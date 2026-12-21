@@ -20,7 +20,7 @@ import { SUBMIT_ANSWER_ACTION, TurnEffectsSchema, harnessGet, sessionAsk, sessio
 import { z } from "zod";
 
 import { visibleSpecs } from "./bridge.ts";
-import { agentActionName } from "./language.ts";
+import { GoalPromptInputSchema, agentActionName } from "./language.ts";
 
 /**
  * The niwa actions the session of an agent call sees.
@@ -63,6 +63,7 @@ const agentFields = (launch: HarnessLaunch) =>
     schema: JsonSchemaValue.optional().describe("JSON Schema for structured answer (requires object with worktree)"),
     effects: TurnEffectsSchema.optional().describe("Retry effects (only when prompt is omitted)"),
     stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking stuck"),
+    goal: GoalPromptInputSchema.optional().describe("Operator-owned Session Goal attached to the session start"),
     box: SessionBoxSchema.optional().describe('Sandbox policy ({allow}, {only}, "harness", or false)'),
   });
 
@@ -203,6 +204,7 @@ export function buildAgentStartInput(
     ...(input.mode === undefined ? {} : { mode: input.mode }),
     ...(cwd === undefined ? {} : { cwd }),
     ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+    ...(input.goal === undefined ? {} : { goal: input.goal }),
     ...(input.box === undefined ? {} : { box: input.box }),
     ...blocks,
     ...(input.profile === undefined ? {} : { profile: input.profile }),

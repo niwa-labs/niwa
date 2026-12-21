@@ -34,6 +34,7 @@ function buildNcodeSides(niwaOnly = false, allow = true): SideCapabilities {
       tools: { niwaOnly, allow },
       attachments: NCODE_ATTACHMENTS,
       delegation: true,
+      goal: true,
     },
   };
 }
@@ -67,6 +68,7 @@ export function ncodeCapabilities(): KindCapabilities {
       },
       attachments: { image: ADMITTED, file: UNSUPPORTED },
       delegation: ADMITTED,
+      goal: ADMITTED,
     },
     insert: NO_INSERT,
   };

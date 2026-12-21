@@ -42,6 +42,7 @@ import {
   IdIndex,
   JsonSchemaValue,
   MCP_TURN_FENCE_ENV,
+  recordTypeName,
   TOKEN_ENV,
   UnknownId,
   ValidationError,
@@ -71,7 +72,7 @@ import { ARTIFACT_MAX_BYTES, ArtifactTooLarge, CORE_TYPES } from "@niwa-labs/cor
 import { HISTORY_ACCELERATOR, MCP_TURN_SESSIONS, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
-import type { ActionContext, ArtifactRef, Caller, FaultCode, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ActionDb, ArtifactRef, Caller, FaultCode, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
 import type { HistoryAcceleratorOffer, Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
@@ -104,6 +105,8 @@ import type { HistoryIndex } from "@niwa-labs/history";
 import type {
   ContextMode,
   DeliveryReceipt,
+  GoalControl,
+  GoalPrompt,
   Harness,
   HarnessBinding,
   HarnessModel,
@@ -157,6 +160,7 @@ import {
   dbGetMessageById,
   dbGetMessageByKey,
   dbGetMessageRev,
+  dbGetGoal,
   dbGetSession,
   dbGetSessionById,
   dbHasBelonging,
@@ -171,6 +175,7 @@ import {
   dbRecordBelonging,
   dbRecordDetached,
   dbRecordEnded,
+  dbRecordGoal,
   dbRecordMark,
   dbRecordMcpStatus,
   dbRecordTransferred,
@@ -234,6 +239,7 @@ import {
   SessionBoxManifest,
   SessionCompacted,
   SessionDetached,
+  SessionGoal,
   SessionInputSending,
   SessionInputSettled,
   SessionStartNamed,
@@ -324,6 +330,10 @@ import {
   sessionBelong,
   sessionCompact,
   sessionGet,
+  sessionGoalClear,
+  sessionGoalCreate,
+  sessionGoalGet,
+  sessionGoalPatch,
   sessionEnd,
   sessionHandoff,
   sessionInterrupt,
@@ -350,7 +360,18 @@ import {
 } from "./actions.ts";
 import { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 import type { VisibleActionsInput } from "./visible.ts";
-import type { SessionMessage } from "./contracts.ts";
+import type { Goal, GoalCreateInput, GoalPatchInput, GoalRequest, SessionMessage } from "./contracts.ts";
+import { GoalSchema } from "./contracts.ts";
+import {
+  exactCallRule,
+  foldGoal,
+  goalHoldsProcess,
+  goalStatusHolds,
+  holdsExactCall,
+  isGoalOperator,
+  nextGoalProjection,
+} from "./goal.ts";
+import type { GoalProjection, GoalSnapshot } from "./goal.ts";
 import { TurnSettledResult } from "./actions.ts";
 import { Compacted } from "./insert-plugin.ts";
 import { SessionEventBus } from "./events.ts";
@@ -1092,6 +1113,22 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (parsed.success) dbRecordTransferred(client, parsed.data.session, parsed.data.toRun);
             break;
           }
+          case SessionGoal.name: {
+            const parsed = SessionGoal.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordGoal(client, parsed.data.session, {
+                goal: parsed.data.goal,
+                updatedAt: parsed.data.goal === null ? parsed.data.updatedAt : parsed.data.goal.updatedAt,
+                ...(parsed.data.goal === null
+                  ? parsed.data.goalId === undefined
+                    ? {}
+                    : { goalId: parsed.data.goalId }
+                  : { goalId: parsed.data.goal.goalId }),
+                cleared: parsed.data.goal === null,
+              });
+            }
+            break;
+          }
           case SessionBelongs.name: {
             const parsed = SessionBelongs.schema.safeParse(row.data);
             if (parsed.success) dbRecordBelonging(client, parsed.data.session, parsed.data.to, parsed.data.source, row.at);
@@ -1340,6 +1377,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       // warm process is what that work will run in, and a session that never ran a turn cannot be
       // attached again once the process is gone.
       hasPendingWork: (ref) => ledger.hasPendingWorkForSession(ref),
+      // An active goal — a deferred kickoff, a resumed goal, or one waiting on execution — is work
+      // the session is still doing: its process is not idle and is never evicted for being idle.
+      hasActiveGoal: (ref) => goalHolds(ref),
       isEnded: (ref) => ended(ref),
       onBeforeEvict: (ref, reason) => {
         evictionReasons.set(ref, reason);
@@ -1781,6 +1821,176 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const isOwnerCaller = (caller: Caller): boolean =>
       caller.kind === "host" || (caller.kind === "client" && caller.principal?.kind === "owner");
 
+    // -----------------------------------------------------------------------
+    // Session goals: persisted projection, monotonic merge, operator gate
+    // -----------------------------------------------------------------------
+
+    /**
+     * The protected `workflow.run.requested` allow-list of a workflow run, read without a dependency
+     * on the workflow plugin (as `plain-child.ts` reads its isolation fields).
+     */
+    const RUN_REQUESTED_TYPE = recordTypeName("workflow.run.requested");
+    const RunAllow = z.object({
+      run: z.string(),
+      allow: z.object({ rules: z.array(z.string()) }).optional(),
+    });
+
+    /**
+     * The rules the operator explicitly delegated to a run when the run was requested directly by
+     * the owner or the host: the trusted `workflow.run.requested` record's `allow.rules`, and nothing
+     * the caller says about itself. A child run, a worker run, a handler-issued request, or any
+     * request whose actor is not the owner or the host yields undefined.
+     */
+    const operatorRunAllow = (caller: Caller): readonly string[] | undefined => {
+      if (caller.kind !== "client" || caller.principal?.kind !== "run") return undefined;
+      const journal = api.journal?.();
+      if (journal === undefined) return undefined;
+      const run = runIdOfPrincipal(caller.principal.id);
+      const rows = journal.find({ type: RUN_REQUESTED_TYPE, field: "run", equals: run });
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        const row = rows[index];
+        if (row === undefined) continue;
+        const trusted =
+          row.actor.kind === "host" ||
+          (row.actor.kind === "client" && row.actor.principal?.kind === "owner");
+        if (!trusted) continue;
+        const parsed = RunAllow.safeParse(row.data);
+        if (!parsed.success || parsed.data.run !== run) continue;
+        return parsed.data.allow?.rules ?? [];
+      }
+      return undefined;
+    };
+
+    /**
+     * The operator gate for goals. Creating, patching and clearing a goal, and the verification
+     * settings (`verifyCommand`, `verifyTimeoutSeconds`, `verificationMode`), are strictly the
+     * operator's: a managed worker session, a workflow run, or a profile-limited token never holds
+     * them, even when it may otherwise control the session.
+     *
+     * The one delegation is an operator workflow run: a run whose trusted `workflow.run.requested`
+     * was issued directly by the owner or the host with `allow.rules` naming this exact goal action
+     * (`session.goal.<verb>`, never a wildcard), and whose live effective grant still holds that
+     * exact rule. The run keeps its own identity throughout; nothing is forwarded as the owner.
+     */
+    const isDelegatedGoalOperator = (caller: Caller, action: string): boolean => {
+      if (caller.kind !== "client" || caller.principal?.kind !== "run") return false;
+      let rights: ReturnType<typeof api.rights>;
+      try {
+        rights = api.rights(caller);
+      } catch {
+        return false;
+      }
+      if (!holdsExactCall(rights, action)) return false;
+      const allow = operatorRunAllow(caller);
+      if (allow === undefined) return false;
+      return allow.some((spec) => exactCallRule(spec) === action);
+    };
+
+    const requireGoalOperator = (caller: Caller, action: string, what: string): void => {
+      if (isGoalOperator(caller)) return;
+      if (isDelegatedGoalOperator(caller, action)) return;
+      throw new CallError({
+        code: "FORBIDDEN",
+        retryable: false,
+        message: `only the operator may ${what}`,
+      });
+    };
+
+    /**
+     * The persisted goal projection of a session: the indexed projection in the sessions table, with
+     * the journal fold as the fallback only when no database is open or the session row is missing.
+     */
+    const goalProjectionOf = (ref: SessionRef): GoalProjection | undefined => {
+      if (api.db.open) {
+        const stored = dbGetGoal(api.db.client, ref);
+        // The row answers for the session: only a missing row falls back to the journal scan, so
+        // a goal-less session never scans it on the pool path.
+        if (stored !== undefined) return stored ?? undefined;
+      }
+      const journal = api.journal?.();
+      if (journal === undefined) return undefined;
+      return foldGoal(
+        journal
+          .find({ type: SessionGoal.name, field: "session", equals: ref })
+          .map((row) => ({ data: row.data, at: row.at })),
+      );
+    };
+
+    /** Whether an active goal holds the session's warm process (no idle eviction, never reported idle). */
+    const goalHolds = (ref: SessionRef): boolean => goalHoldsProcess(goalProjectionOf(ref));
+
+    /**
+     * The clear snapshot for a session, stamped with the server `updatedAt` of the goal it clears.
+     * Undefined when there is no goal to clear: a clear with nothing to end is not a fact of its own.
+     * `cleared` is the goal the harness reported before the clear, when the caller knows it.
+     */
+    const clearSnapshotOf = (ref: SessionRef, cleared: Goal | null | undefined = undefined): GoalSnapshot | undefined => {
+      const current = goalProjectionOf(ref);
+      const goal = cleared ?? current?.goal ?? null;
+      if (goal !== null) return { goal: null, goalId: goal.goalId, updatedAt: goal.updatedAt };
+      if (current?.goal != null) {
+        return {
+          goal: null,
+          ...(current.goalId === undefined ? {} : { goalId: current.goalId }),
+          updatedAt: current.updatedAt,
+        };
+      }
+      return undefined;
+    };
+
+    /**
+     * Persist one goal snapshot if it is newer than the projection, and answer the resulting goal.
+     * The `session.goal` record and the indexed projection row are written in one transaction, so a
+     * host that restarts reads the goal from the sessions table without folding the journal and
+     * without a live process.
+     */
+    const recordGoalSnapshot = async (
+      ref: SessionRef,
+      snapshot: GoalSnapshot,
+      db: ActionDb | undefined = undefined,
+    ): Promise<Goal | null> => {
+      const current = goalProjectionOf(ref);
+      const projection = nextGoalProjection(current, snapshot);
+      if (projection === undefined) return current?.goal ?? null;
+      const data = {
+        session: ref,
+        goal: projection.goal,
+        ...(projection.goalId === undefined ? {} : { goalId: projection.goalId }),
+        updatedAt: projection.updatedAt,
+      };
+      if (db !== undefined) {
+        // In an action: one transaction, with the caller as the record's actor.
+        db.transaction((tx) => {
+          markSynced(tx.emit(SessionGoal, data));
+          dbRecordGoal(tx.client, ref, projection);
+        });
+      } else if (api.db.open) {
+        api.db.transaction((tx) => {
+          markSynced(tx.emit(SessionGoal, data));
+          dbRecordGoal(tx.client, ref, projection);
+        });
+      } else {
+        await api.emit(SessionGoal, data);
+      }
+      pool.touch(ref);
+      bumpTurnVersion(ref);
+      return projection.goal;
+    };
+
+    /**
+     * The goal prompt as the harness takes it: the fields the caller gave, and nothing invented.
+     * `undefined` fields are left out so a harness never reads an absent cap as cleared.
+     */
+    const goalPromptPayload = (goal: GoalRequest & { readonly deferKickoff?: boolean }): GoalPrompt => ({
+      ...(goal.objective === undefined ? {} : { objective: goal.objective }),
+      ...(goal.tokenBudget === undefined ? {} : { tokenBudget: goal.tokenBudget }),
+      ...(goal.turnBudget === undefined ? {} : { turnBudget: goal.turnBudget }),
+      ...(goal.timeBudgetSeconds === undefined ? {} : { timeBudgetSeconds: goal.timeBudgetSeconds }),
+      ...(goal.verifyCommand === undefined ? {} : { verifyCommand: goal.verifyCommand }),
+      ...(goal.verifyTimeoutSeconds === undefined ? {} : { verifyTimeoutSeconds: goal.verifyTimeoutSeconds }),
+      ...(goal.verificationMode === undefined ? {} : { verificationMode: goal.verificationMode }),
+    });
+
     /** Enforce path confinement for non-owner callers and resolve artifact attachments into inline base64. */
     const resolveAttachments = (
       attachments: readonly PromptAttachment[] | undefined,
@@ -1919,6 +2129,27 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               }
             }
             switch (event.kind) {
+              case "goal": {
+                // A goal snapshot from the harness, merged as the adapters merge it: goal ids are
+                // retired on clear or replacement, a clear for another goal id is stale and
+                // dropped, and a clear is stamped with the server `updatedAt` of the cleared goal.
+                if (event.goal !== null) {
+                  await recordGoalSnapshot(ref, { goal: event.goal });
+                } else {
+                  const current = goalProjectionOf(ref);
+                  const held = current?.goal ?? null;
+                  // A late clear for another goal id never clears the goal the session holds now.
+                  if (event.goalId !== undefined && held !== null && event.goalId !== held.goalId) break;
+                  const clearedId = event.goalId ?? held?.goalId ?? current?.goalId;
+                  if (clearedId === undefined && held === null) break;
+                  await recordGoalSnapshot(ref, {
+                    goal: null,
+                    ...(clearedId === undefined ? {} : { goalId: clearedId }),
+                    updatedAt: held?.updatedAt ?? current?.updatedAt ?? 0,
+                  });
+                }
+                break;
+              }
               case "model":
                 if (event.model !== named) {
                   named = event.model;
@@ -2597,6 +2828,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const belongs = (ref: SessionRef, to: Address): boolean =>
       api.db.open ? dbHasBelonging(api.db.client, ref, to) : false;
 
+    /**
+     * A session entry with its persisted goal projection. A session whose goal is active is still
+     * working the goal while no turn runs: it is never reported idle.
+     */
+    const withGoalProjection = (entry: z.output<typeof SessionEntrySchema>): z.output<typeof SessionEntrySchema> => {
+      if (entry.goal === undefined) return entry;
+      const holds = entry.goal !== null && goalStatusHolds(entry.goal.status);
+      const state = entry.state === "idle" && holds ? ("running" as const) : entry.state;
+      return { ...entry, goal: entry.goal, state };
+    };
+
     api.action(
       action(sessionList, {
         recovery: "repeat",
@@ -2620,11 +2862,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           });
           const { page, hasMore, nextCursor } = pageOf(entries, input.limit ?? SESSION_LIST_DEFAULT, input.cursor, filterHash);
           const projected = page.map((entry) =>
-            projectSessionEntry(entry, {
-              includeUsage: input.includeUsage ?? false,
-              includeMcpServers: input.includeMcpServers ?? "issues",
-              keepZeroUsage: false,
-            }),
+            withGoalProjection(
+              projectSessionEntry(entry, {
+                includeUsage: input.includeUsage ?? false,
+                includeMcpServers: input.includeMcpServers ?? "issues",
+                keepZeroUsage: false,
+              }),
+            ),
           );
           const belongings =
             input.includeBelongings === true && api.db.open
@@ -2654,15 +2898,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const entry = catalog.get(ref);
           if (entry?.id === undefined) throw new UnknownId(input.id, "session");
           const full = input.detail === "full";
-          const projected = projectSessionEntry(entry, {
-            includeUsage: true,
-            includeMcpServers: full ? "all" : "issues",
-            keepZeroUsage: full,
-          });
+          const projected = withGoalProjection(
+            projectSessionEntry(entry, {
+              includeUsage: true,
+              includeMcpServers: full ? "all" : "issues",
+              keepZeroUsage: full,
+            }),
+          );
           const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set([ref])) : [];
           return {
             ...projected,
             id: entry.id,
+            ...(projected.goal === undefined ? {} : { goal: projected.goal }),
             ...(belongings.length === 0 ? {} : { belongings }),
           };
         },
@@ -2795,8 +3042,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     ) => {
       const channels = binding.control?.contextChannels;
       const niwaOnly = binding.instance.sides.control?.tools?.niwaOnly;
+      const goalCap = binding.instance.sides.control?.goal === true;
       const minimalCaps =
-        niwaOnly === undefined ? {} : { control: { tools: { niwaOnly } } };
+        niwaOnly === undefined && !goalCap
+          ? {}
+          : {
+              control: {
+                ...(goalCap ? { goal: true as const } : {}),
+                ...(niwaOnly === undefined ? {} : { tools: { niwaOnly } }),
+              },
+            };
       const hasOptionsSchema = binding.options !== undefined && (opts.includeOptions || opts.fullDetail);
       const nonEmptyBlock = binding.options !== undefined && binding.options.schema !== NoOptions;
       return {
@@ -3066,6 +3321,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                         ...(attachmentsSummary.length > 0 ? { attachments: attachmentsSummary } : {}),
                         ...(controlSide.delegation === true ? { delegation: true as const } : {}),
                         ...(controlSide.compact === true ? { compact: true as const } : {}),
+                        ...(controlSide.goal === true ? { goal: true as const } : {}),
                       },
                     }),
                 sandbox: {
@@ -4110,6 +4366,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "local",
         run: async (raw, ctx) => {
           const input = resolveStart(raw);
+          if (input.goal !== undefined) {
+            requireGoalOperator(ctx.caller, "session.goal.create", "create a goal with a session start");
+            requireGoalOption(instanceOf(bindings, input.harness), input.goal);
+          }
           // The prompt is an input under an operation: a retry with it answers the session it made.
           const operation = input.operation ?? ctx.operationId;
           if (operation.startsWith("session-retry:")) {
@@ -4221,6 +4481,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
             const answer = startUnder(operation, input.context)?.answer;
             if (answer === undefined) throw new Error(`the start under operation "${operation}" was written and cannot be read back`);
+            void applyStartGoal(ref, input.goal);
             return await finalizeStartAnswer(answer);
           }
           const answer = starting(input, ctx, operation, digest);
@@ -4518,6 +4779,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           recording(mark, instance.id, launch, ctx, () => control.start({
             // A schema the first answer must pass rides on the prompt as one more section, as a send carries it.
             prompt: withTurnContext(input.schema === undefined ? startPrompt : promptWithSchema(startPrompt, input.schema), text),
+            // A one-shot goal rides the first prompt (never prompt metadata with deferKickoff).
+            ...(input.goal === undefined ? {} : { goal: goalPromptPayload(input.goal) }),
             ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
             model: input.model,
             effort: effectiveEffort,
@@ -4649,6 +4912,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               control,
             });
             follow(control, ref, id);
+            void applyStartGoal(ref, input.goal);
           }
           observedStart = true;
           observeLaunch({
@@ -4696,6 +4960,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               pendingStartLeases.set(ref, pool.acquireTurn(ref));
             }
             follow(control, ref, id);
+            void applyStartGoal(ref, input.goal);
           }
         } finally {
           attaching.delete(ref);
@@ -4876,6 +5141,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       ctx: ActionContext;
       prompt?: Prompt;
       rawPrompt?: Prompt;
+      goal?: GoalPrompt;
       effort?: string;
       context?: ContextMode;
       visible?: VisibleActionsInput;
@@ -4884,7 +5150,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       requireSubmitAnswer?: boolean;
       mcpTurnFence?: true;
     }): Promise<z.output<typeof sessionResume.output>> => {
-      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false, requireSubmitAnswer = false } = params;
+      const { ref, id, control, caller, ctx, prompt, rawPrompt, goal: resumeGoal, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false, requireSubmitAnswer = false } = params;
       if (ended(ref)) {
         throw new SessionRefusal("ended-session", "the session has ended");
       }
@@ -5078,6 +5344,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ...(model === undefined ? {} : { model }),
             ...(passContext && effectiveContext !== undefined ? { context: effectiveContext } : {}),
             ...blocksOfSession(started),
+            ...(resumeGoal === undefined ? {} : { goal: resumeGoal }),
             ...(prompt === undefined ? {} : { prompt: withTurnContext(prompt, text) }),
             ...(launches && startedIn !== undefined ? { cwd: startedIn } : {}),
             ...(launches && requested !== undefined ? { visible } : {}),
@@ -5177,6 +5444,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             control,
           });
           follow(control, ref, id);
+          // A cold process may have restarted with the goal paused by the harness: read it back so
+          // the projection shows the restart reason and the operator can resume it explicitly.
+          void reconcileGoalFromHarness(ref);
         }
         issuedFreshMark = undefined;
         observedResume = true;
@@ -5314,6 +5584,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       effect: "write",
       world: "local",
       run: async (input, ctx) => {
+        if (input.goal !== undefined) {
+          requireGoalOperator(ctx.caller, "session.goal.create", "resume a session with a goal");
+        }
         const { ref, id, control } = controlOf(input.session, "resume", ctx.caller);
         const instance = instanceOf(bindings, id.harness);
         if (input.effort !== undefined) {
@@ -5327,6 +5600,36 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ? rawPrompt
             : { ...rawPrompt, attachments: resolvedResumeAttachments };
         checkActiveControl(ref, ctx.caller);
+        if (input.goal !== undefined) {
+          requireGoalOption(instance, input.goal);
+          if (prompt === undefined || !hasTurn(prompt)) {
+            // No prompt to carry the goal: the session is attached first and the goal is then
+            // created on it, with the objective the caller gave.
+            const objective = input.goal.objective;
+            if (objective === undefined) {
+              throw new ValidationError("a resume goal without a prompt needs an objective");
+            }
+            const attached = await withSessionLock(ref, () =>
+              attachLocked({
+                ref,
+                id,
+                control,
+                caller: ctx.caller,
+                ctx,
+                effort: input.effort,
+                context: input.context,
+                visible: input.visible,
+                check,
+                mcpTurnFence: input.mcpTurnFence,
+              }),
+            );
+            const { objective: _objective, ...rest } = input.goal;
+            const goalControl = goalControlFor(input.session, ctx.caller, "create a goal").goal;
+            const { goal } = await withSessionLock(ref, () => goalControl.create(id, { objective, ...rest }));
+            await recordGoalSnapshot(ref, { goal }, ctx.db);
+            return { ...attached };
+          }
+        }
         const answer = await withSessionLock(ref, () =>
           attachLocked({
             ref,
@@ -5336,6 +5639,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ctx,
             prompt,
             rawPrompt,
+            ...(input.goal === undefined ? {} : { goal: goalPromptPayload(input.goal) }),
             effort: input.effort,
             context: input.context,
             visible: input.visible,
@@ -5368,7 +5672,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       input: z.output<typeof sessionSend.input>, ctx: ActionContext,
       retrying?: { track: TrackedSend; check(): void; borrowedSlot?: Slot },
     ): Promise<SendOutput> => {
+      if (input.goal !== undefined) {
+        requireGoalOperator(ctx.caller, "session.goal.create", "create a goal with a session message");
+      }
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
+      const goalOption = input.goal;
+      if (goalOption !== undefined) {
+        requireGoalOption(instanceOf(bindings, id.harness), goalOption);
+        // A retried one-shot goal prompt carries the goal again: the control side checks the
+        // session's goal before resending a goal prompt, so a goal a dropped attempt created is
+        // never created twice and its prompt is never delivered twice.
+      }
       requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
       const resolvedAttachments = resolveAttachments(input.attachments, ctx.caller);
       const wantsTrack = input.track === true || input.schema !== undefined || input.waitMs !== undefined;
@@ -5419,6 +5733,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             kind: "send-retry",
             session: ref,
             message: input.message,
+            ...(goalOption === undefined ? {} : { goal: goalOption }),
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
             ...(input.schema === undefined ? {} : { schema: input.schema }),
             ...(input.effects === undefined ? {} : { effects: input.effects }),
@@ -5442,11 +5757,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           slot.beginDispatch?.({ signal: ctx.signal });
           const hasAttachments = resolvedAttachments !== undefined && resolvedAttachments.length > 0;
           const sendOptions: SendOptions | undefined =
-            input.into === undefined && !hasAttachments
+            input.into === undefined && !hasAttachments && goalOption === undefined
               ? undefined
               : {
                   ...(input.into === undefined ? {} : { into: input.into }),
                   ...(hasAttachments ? { attachments: resolvedAttachments } : {}),
+                  ...(goalOption === undefined ? {} : { goal: goalPromptPayload(goalOption) }),
                 };
           const receipt = await withDispatchingTurnOp(ref, slot.lease, () =>
             launchEnvironment.input(ctx, ref, operation ?? ctx.operationId,
@@ -5460,6 +5776,7 @@ ${message}`,
                   sendOptions);
               }, input.into === undefined),
           );
+          if (goalOption !== undefined) await reconcileGoalFromHarness(ref, ctx.db);
           const numberedReceipt = receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
           slot.reached(ref, numberedReceipt);
           if (numberedReceipt.status !== "handled" && numberedReceipt.status !== "delivered") {
@@ -5494,9 +5811,12 @@ ${message}`,
       }
 
       const body =
-        input.attachments === undefined || input.attachments.length === 0
-          ? [input.message, input.into ?? null]
-          : [input.message, input.into ?? null, input.attachments];
+        [
+          input.message,
+          input.into ?? null,
+          ...(input.attachments === undefined || input.attachments.length === 0 ? [] : [input.attachments]),
+          ...(goalOption === undefined ? [] : [goalOption]),
+        ];
       const digest = createHash("sha256").update(track === undefined ? JSON.stringify(body) : stableJson([...body, track])).digest("hex");
       const conflict = () => new SessionRefusal("operation-conflict", `operation "${operation}" was a send of another message into this session`);
       const key = JSON.stringify([ref, operation]);
@@ -6519,6 +6839,7 @@ ${message}`,
         {
           session: input.session,
           message,
+          ...(input.goal === undefined ? {} : { goal: input.goal }),
           ...(attachments === undefined ? {} : { attachments }),
           ...(input.into === undefined ? {} : { into: input.into }),
           ...(input.schema === undefined ? {} : { schema: input.schema }),
@@ -6550,6 +6871,7 @@ ${message}`,
           {
             session: input.session,
             prompt: promptFrom(input.message),
+            ...(input.goal === undefined ? {} : { goal: input.goal }),
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
             ...(input.into === undefined ? {} : { into: input.into }),
             ...(input.schema === undefined ? {} : { schema: input.schema }),
@@ -6570,6 +6892,9 @@ ${message}`,
       run: async (input, ctx) => {
         const { ref } = controlOf(input.session, "resume", ctx.caller);
         if (!startedOf(ref) || ended(ref)) throw new ValidationError("sleep requires an open managed session");
+        if (goalHolds(ref)) {
+          throw new SessionRefusal("goal-active", "a session holding an active goal cannot sleep; pause or clear the goal first");
+        }
         return { evicted: await pool.evict(ref, "session.sleep", { ignorePendingWork: true }) };
       },
     }));
@@ -6608,6 +6933,7 @@ ${message}`,
         requireReopenRights();
         return ctx.step(sessionStart, {
           harness: id.harness, cwd: prior.cwd, prompt, visible: input.visible, waitMs: input.waitMs,
+          ...(input.goal === undefined ? {} : { goal: input.goal }),
         });
       },
     }));
@@ -6635,6 +6961,7 @@ ${message}`,
           {
             session: input.session,
             prompt: promptFrom(input.message),
+            ...(input.goal === undefined ? {} : { goal: input.goal }),
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
             ...(input.into === undefined ? {} : { into: input.into }),
             ...(input.schema === undefined ? {} : { schema: input.schema }),
@@ -6648,6 +6975,201 @@ ${message}`,
         return { handle: out.handle, result: out.result! };
       },
     }));
+
+    // -----------------------------------------------------------------------
+    // Session goal actions: operator-only create/patch/clear, controller-readable get
+    // -----------------------------------------------------------------------
+
+    /**
+     * The goal control of a binding, when the installation declares the capability.
+     *
+     * Strictly gated: a side that does not declare `control.goal` is never asked, even if its object
+     * happens to carry the method; the refusal is `Unsupported`, before anything is sent.
+     */
+    const goalControlOn = (binding: HarnessBinding | undefined): GoalControl | undefined => {
+      if (binding === undefined || binding.control === undefined) return undefined;
+      if (binding.instance.sides.control?.goal !== true) return undefined;
+      return binding.control.goal;
+    };
+    /** The goal control of the session a caller named, refusing a harness that does not advertise it. */
+    const goalControlFor = (input: z.output<typeof SessionRefInput>, caller: Caller, what: string) => {
+      const ref = refOf(input);
+      authorizeControl(ref, caller);
+      const id = sessionOf(ref);
+      const binding = bindings.find((one) => one.instance.id === id.harness);
+      if (binding === undefined) throw new Error(`harness "${id.harness}" is not known`);
+      const goal = goalControlOn(binding);
+      if (goal === undefined) {
+        const instance = binding.instance;
+        throw new Unsupported(
+          instance.id,
+          "control",
+          "goal",
+          instance.sides.control === undefined
+            ? "the control side does not exist"
+            : "this harness does not advertise the goal capability",
+        );
+      }
+      return { ref, id, goal, what };
+    };
+    /** Refuse a goal request on a harness that does not advertise the capability, before anything is sent. */
+    const requireGoalOption = (instance: Harness, requested: unknown): void => {
+      if (requested === undefined) return;
+      if (instance.sides.control?.goal === true) return;
+      throw new Unsupported(
+        instance.id,
+        "control",
+        "goal",
+        instance.sides.control === undefined
+          ? "the control side does not exist"
+          : "this harness does not advertise the goal capability",
+      );
+    };
+
+    /**
+     * Ask the harness for the session's goal and reconcile the persisted projection with it.
+     *
+     * Called when a cold process attaches (resume, attach, or the first start with a goal): a goal
+     * the harness reports as paused after a restart is written down with that reason, so a caller
+     * sees it needs an explicit resume. A harness that is not reachable, or does not advertise the
+     * capability, leaves the projection as it was; a reconciliation never breaks an attach.
+     */
+    const reconcileGoalFromHarness = async (ref: SessionRef, db: ActionDb | undefined = undefined): Promise<Goal | null> => {
+      const id = sessionOf(ref);
+      const binding = bindings.find((one) => one.instance.id === id.harness);
+      const goalControl = goalControlOn(binding);
+      if (goalControl === undefined) return goalProjectionOf(ref)?.goal ?? null;
+      try {
+        const { goal } = await goalControl.get(id);
+        const persisted = goalProjectionOf(ref);
+        if (goal === null) {
+          if (persisted === undefined || persisted.goal === null) return null;
+          const snapshot = clearSnapshotOf(ref);
+          return snapshot === undefined ? persisted.goal : await recordGoalSnapshot(ref, snapshot, db);
+        }
+        return await recordGoalSnapshot(ref, { goal }, db);
+      } catch {
+        return goalProjectionOf(ref)?.goal ?? null;
+      }
+    };
+
+    /**
+     * The goal of a session that was just started: the kickoff goal rode the first prompt, so the
+     * harness's own snapshot is reconciled once the session has a name. A failure here never undoes
+     * the start.
+     */
+    const applyStartGoal = async (ref: SessionRef, goal: GoalRequest | undefined, db: ActionDb | undefined = undefined): Promise<void> => {
+      if (goal === undefined) return;
+      await reconcileGoalFromHarness(ref, db);
+    };
+
+    api.action(
+      action(sessionGoalGet, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        run: async (input, ctx) => {
+          requireGoalOperator(ctx.caller, "session.goal.get", "read a session goal");
+          const ref = refOf(input.session);
+          authorizeControl(ref, ctx.caller);
+          const id = sessionOf(ref);
+          const binding = bindings.find((one) => one.instance.id === id.harness);
+          if (binding === undefined) throw new Error(`harness "${id.harness}" is not known`);
+          const goalControl = goalControlOn(binding);
+          const persisted = goalProjectionOf(ref);
+          if (goalControl === undefined) {
+            // A harness without the capability has no goal for the session; the projection (if an
+            // operator ever recorded one) is still answered, and a bare session reads as null.
+            if (persisted !== undefined) return { goal: persisted.goal };
+            throw new Unsupported(
+              binding.instance.id,
+              "control",
+              "goal",
+              binding.instance.sides.control === undefined
+                ? "the control side does not exist"
+                : "this harness does not advertise the goal capability",
+            );
+          }
+          let live: Goal | null | undefined;
+          try {
+            live = (await goalControl.get(id)).goal ?? null;
+          } catch (error) {
+            // An unreachable harness keeps what was persisted: the projection is what survives a restart.
+            if (persisted !== undefined) return { goal: persisted.goal };
+            throw error;
+          }
+          // A null live goal with nothing persisted is not a clear: a read writes nothing.
+          if (live === null) {
+            const snapshot = clearSnapshotOf(ref);
+            if (snapshot === undefined) return { goal: null };
+            return { goal: await recordGoalSnapshot(ref, snapshot, ctx.db) };
+          }
+          const goal = await recordGoalSnapshot(ref, { goal: live }, ctx.db);
+          return { goal };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionGoalCreate, {
+        recovery: "do-not-repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          requireGoalOperator(ctx.caller, "session.goal.create", "create a session goal");
+          const ref = refOf(input.session);
+          const id = sessionOf(ref);
+          const binding = bindings.find((one) => one.instance.id === id.harness);
+          if (binding === undefined) throw new Error(`harness "${id.harness}" is not known`);
+          const goalControl = goalControlFor(input.session, ctx.caller, "create a goal").goal;
+          const { session: _session, ...options } = input;
+          const { goal } = await withSessionLock(ref, () => goalControl.create(id, options));
+          await recordGoalSnapshot(ref, { goal }, ctx.db);
+          return { goal };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionGoalPatch, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          requireGoalOperator(ctx.caller, "session.goal.patch", "change a session goal");
+          const ref = refOf(input.session);
+          const id = sessionOf(ref);
+          const goalControl = goalControlFor(input.session, ctx.caller, "change a goal").goal;
+          const { session: _session, ...options } = input;
+          const { goal } = await withSessionLock(ref, () => goalControl.patch(id, options));
+          await recordGoalSnapshot(ref, { goal }, ctx.db);
+          return { goal };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionGoalClear, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          requireGoalOperator(ctx.caller, "session.goal.clear", "clear a session goal");
+          const ref = refOf(input.session);
+          const id = sessionOf(ref);
+          const goalControl = goalControlFor(input.session, ctx.caller, "clear a goal").goal;
+          const { cleared, before } = await withSessionLock(ref, async () => {
+            // Read the goal first: the clear is stamped with the cleared goal's own server epoch.
+            const live = await goalControl.get(id).then((reply) => reply.goal, () => null);
+            const result = await goalControl.clear(id);
+            return { cleared: result.cleared, before: live };
+          });
+          const snapshot = clearSnapshotOf(ref, before);
+          if (snapshot !== undefined) await recordGoalSnapshot(ref, snapshot, ctx.db);
+          return { cleared };
+        },
+      }),
+    );
 
     api.action(
       action(sessionInterrupt, {
@@ -7412,6 +7934,7 @@ ${message}`,
                 session: ref,
                 message: String(payload.message ?? ""),
                 operation: retryOpId,
+                ...(payload.goal === undefined ? {} : { goal: payload.goal as GoalRequest }),
                 ...(payload.attachments === undefined ? {} : { attachments: payload.attachments as PromptAttachment[] }),
                 ...(payload.schema === undefined ? {} : { schema: payload.schema as z.output<typeof JsonSchemaValue> }),
                 ...(payload.effects === undefined ? {} : { effects: payload.effects as z.output<typeof TurnEffectsSchema> }),
@@ -8575,6 +9098,7 @@ export {
   SessionDetached,
   SessionDispatchDue,
   SessionEnded,
+  SessionGoal,
   SessionMarked,
   SessionMcpStatus,
   SessionMessageChanged,
@@ -8733,6 +9257,10 @@ export {
   sessionBelong,
   sessionCompact,
   sessionGet,
+  sessionGoalClear,
+  sessionGoalCreate,
+  sessionGoalGet,
+  sessionGoalPatch,
   sessionEnd,
   sessionHandoff,
   sessionInterrupt,
@@ -8761,6 +9289,56 @@ export {
   sessionSend,
   sessionStart,
 } from "./actions.ts";
+export {
+  GoalCapabilitiesSchema,
+  GoalCommandCheckSchema,
+  GoalCreateOptionsSchema,
+  GoalCreateSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchOptionsSchema,
+  GoalPatchSchema,
+  GoalPromptSchema,
+  GoalRequestSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
+  GoalVerificationSchema,
+} from "./contracts.ts";
+export type {
+  Goal,
+  GoalCapabilities,
+  GoalCommandCheck,
+  GoalCreateInput,
+  GoalCreateOptions,
+  GoalExecutionWait,
+  GoalExecutionWaitReason,
+  GoalLastVerification,
+  GoalPatchInput,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalRequest,
+  GoalStatus,
+  GoalStatusReason,
+  GoalVerification,
+  GoalVerificationMode,
+} from "./contracts.ts";
+export {
+  GoalProjectionSchema,
+  exactCallRule,
+  foldGoal,
+  goalEpochOf,
+  goalHoldsProcess,
+  goalOf,
+  goalReplaces,
+  holdsExactCall,
+  isGoalOperator,
+  nextGoalProjection,
+  snapshotEpoch,
+} from "./goal.ts";
+export type { GoalCandidate, GoalProjection, GoalRecordRow, GoalSnapshot } from "./goal.ts";
 
 export {
   HARNESS_DISCOVER_ACTION,

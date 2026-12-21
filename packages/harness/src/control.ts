@@ -12,6 +12,7 @@ import { ToolsModeSchema, describeToolsMode } from "./capabilities.ts";
 import type { SessionMode, ToolAllowance, ToolsMode } from "./capabilities.ts";
 import type { Posture } from "./confinement.ts";
 import type { BoxProfile, BoxRequest } from "@niwa-labs/sandbox";
+import type { GoalControl, GoalPrompt } from "./goal.ts";
 import type { OptionBlocks } from "./options.ts";
 import type { ReverseHandler } from "./reverse.ts";
 import {
@@ -329,6 +330,8 @@ export interface SendOptions {
   readonly into?: "turn";
   /** Optional multimodal attachments (images or files) delivered with this message. */
   readonly attachments?: readonly PromptAttachment[];
+  /** Optional one-shot Session Goal carried on the prompt of this turn. */
+  readonly goal?: GoalPrompt;
 }
 
 /**
@@ -356,6 +359,8 @@ export interface StartOptions {
   readonly effort?: string;
   /** The working mode, for the whole life of the session; the instance's own, else `auto`, when absent. */
   readonly mode?: SessionMode;
+  /** Optional one-shot Session Goal carried on the first prompt of the session. */
+  readonly goal?: GoalPrompt;
   readonly visible?: VisibleActions;
   readonly cwd?: string;
   /** The MCP servers the session is given, as niwa names them. */
@@ -426,6 +431,8 @@ export interface ResumeOptions {
   readonly posture?: Posture;
   /** Where the session's reverse requests go, as in `StartOptions`: a resume names the handler the session has from now on. */
   readonly reverse?: ReverseHandler;
+  /** Optional one-shot Session Goal carried on the prompt of this resume. */
+  readonly goal?: GoalPrompt;
 }
 
 /**
@@ -484,7 +491,7 @@ export interface SessionControl {
    * Refuse live writers and unconfirmed idle state. Send no prompt and release
    * any new process on failure. Only sides that can prove these conditions implement it.
    */
-  attachIdle?(id: SessionId, options: Omit<ResumeOptions, "prompt">): Promise<void>;
+  attachIdle?(id: SessionId, options: Omit<ResumeOptions, "prompt" | "goal">): Promise<void>;
 
   /**
    * Sends into a session and says what happened to the message. A send that fails says how far the
@@ -524,6 +531,9 @@ export interface SessionControl {
 
   /** Optional live subagent/delegation control, when the harness supports it. */
   readonly delegation?: DelegationControl;
+
+  /** Optional live Session Goal control, when the harness supports it. */
+  readonly goal?: GoalControl;
 
   /**
    * Models currently offered by this harness installation, when the control side supports live

@@ -13,6 +13,7 @@
     "packages/*/src",
     "packages/script/test/turn-wait-types.ts",
     "packages/core/test/typed-rules-types.ts",
+    "packages/workflow/test/script-goal-drift.test.ts",
     "scripts"
   ]
 }

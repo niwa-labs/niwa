@@ -32,6 +32,8 @@ import { sessionOf } from "./identity.ts";
 import type { LifeState } from "./life.ts";
 import type { BelongingSource, TurnEnding } from "./records.ts";
 import type { SessionMessageStatus } from "./contracts.ts";
+import { GoalProjectionSchema, goalReplaces } from "./goal.ts";
+import type { GoalProjection } from "./goal.ts";
 import type { RetryEffectSchema } from "./retry.ts";
 import type { z } from "zod";
 
@@ -70,6 +72,7 @@ export const sessionsTable = sqliteTable(
     mcpServersJson: text("mcp_servers_json"),
     endedReason: text("ended_reason"),
     endedAt: integer("ended_at"),
+    goalJson: text("goal_json"),
   },
   (table) => [
     uniqueIndex("idx_sessions_id").on(table.id),
@@ -767,6 +770,11 @@ CREATE TABLE IF NOT EXISTS session_quota_outbox (
 CREATE INDEX IF NOT EXISTS idx_session_quota_outbox_sent ON session_quota_outbox (sent_at, id);
 `,
   },
+  {
+    version: 4,
+    name: "add_session_goal_projection",
+    sql: `ALTER TABLE sessions ADD COLUMN goal_json TEXT;`,
+  },
 ];
 
 export type SessionRow = typeof sessionsTable.$inferSelect;
@@ -804,6 +812,7 @@ export interface StoredSessionRecord {
   readonly mcpServers?: McpServerStatus[];
   readonly endedReason?: string;
   readonly endedAt?: number;
+  readonly goal?: GoalProjection;
 }
 
 function parseJson<T>(raw: string | null | undefined): T | undefined {
@@ -828,9 +837,21 @@ function decodeMcpServers(raw: string | null): McpServerStatus[] | undefined {
   return list.sort((a, b) => a.server.localeCompare(b.server));
 }
 
+/** Parse a persisted goal projection; a corrupt row never hides the session. */
+function decodeGoalProjection(raw: string | null | undefined): GoalProjection | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  try {
+    const parsed = GoalProjectionSchema.safeParse(JSON.parse(raw) as unknown);
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function decodeSessionRow(row: SessionRow, bootedAt: Timestamp): StoredSessionRecord {
   const usage = parseJson<UsageTotals>(row.usageJson);
   const mcpServers = decodeMcpServers(row.mcpServersJson);
+  const goal = decodeGoalProjection(row.goalJson);
   return {
     ref: row.ref as SessionRef,
     id: row.id as NiwaSessionId,
@@ -862,12 +883,14 @@ export function decodeSessionRow(row: SessionRow, bootedAt: Timestamp): StoredSe
     ...(mcpServers === undefined ? {} : { mcpServers }),
     ...(row.endedReason === null ? {} : { endedReason: row.endedReason }),
     ...(row.endedAt === null ? {} : { endedAt: row.endedAt }),
+    ...(goal === undefined ? {} : { goal }),
   };
 }
 
 export function toSessionEntry(row: SessionRow, bootedAt: Timestamp): SessionEntry {
   const usage = parseJson<UsageTotals>(row.usageJson);
   const mcpServers = decodeMcpServers(row.mcpServersJson);
+  const goal = decodeGoalProjection(row.goalJson);
   return {
     ref: row.ref as SessionRef,
     id: row.id as NiwaSessionId,
@@ -881,6 +904,7 @@ export function toSessionEntry(row: SessionRow, bootedAt: Timestamp): SessionEnt
     ...(row.lastActivityAt === null ? {} : { lastActivityAt: row.lastActivityAt }),
     ...(usage === undefined ? {} : { usage }),
     ...(mcpServers === undefined ? {} : { mcpServers }),
+    ...(goal === undefined ? {} : { goal: goal.goal }),
     state: effectiveLifeState(row, bootedAt),
   };
 }
@@ -1223,6 +1247,39 @@ export function dbRecordActivity(client: DrizzleDb, ref: SessionRef, at: number)
     })
     .where(eq(sessionsTable.ref, ref))
     .run();
+}
+
+/**
+ * The persisted goal projection of a session: undefined when the session row is missing, null when
+ * the row exists but the session never had a goal, and the projection when it had one.
+ */
+export function dbGetGoal(client: DrizzleDb, ref: SessionRef): GoalProjection | null | undefined {
+  const row = client
+    .select({ goalJson: sessionsTable.goalJson })
+    .from(sessionsTable)
+    .where(eq(sessionsTable.ref, ref))
+    .get();
+  if (row === undefined) return undefined;
+  return decodeGoalProjection(row.goalJson) ?? null;
+}
+
+/**
+ * Write a goal projection monotonically: a snapshot that does not replace the stored one is never
+ * written. Returns true when the row changed.
+ */
+export function dbRecordGoal(client: DrizzleDb, ref: SessionRef, projection: GoalProjection): boolean {
+  const existing = dbGetGoal(client, ref) ?? undefined;
+  if (
+    !goalReplaces(existing, {
+      goal: projection.goal,
+      ...(projection.goalId === undefined ? {} : { goalId: projection.goalId }),
+      epoch: projection.updatedAt,
+    })
+  ) {
+    return false;
+  }
+  client.update(sessionsTable).set({ goalJson: JSON.stringify(projection) }).where(eq(sessionsTable.ref, ref)).run();
+  return true;
 }
 
 /** Touch `stateUpdatedAt` for non-activity life events (advisor, unknown-variant). */

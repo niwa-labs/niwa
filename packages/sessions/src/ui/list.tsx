@@ -12,6 +12,7 @@ import { Badge, Button, FileRef, PageHeading, StateRing, formatAgo } from "@niwa
 import { useCallback, useEffect, useState } from "react";
 
 import type { SessionEntry, SessionState } from "../contracts.ts";
+import { GoalSummaryBadge } from "./goal-panel.tsx";
 import {
   SESSION_STATE_LABEL,
   SESSION_STATE_RING,
@@ -39,6 +40,7 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
   const title = entry.title?.trim() || entry.model || entry.ref;
   const brokenMcp =
     entry.mcpServers?.filter((m) => m.status === "failed" || m.status === "needs-auth") ?? [];
+  const goal = entry.goal;
 
   return (
     <li data-slot="session-row" data-state={entry.state} className="flex min-w-0 flex-col gap-1 py-2.5">
@@ -75,6 +77,7 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
         )}
         {entry.model && entry.model !== title && <span className="min-w-0 wrap-anywhere">{entry.model}</span>}
         {entry.effort && <span data-slot="session-effort">Усилие: {entry.effort}</span>}
+        <GoalSummaryBadge goal={goal} />
         {brokenMcp.length > 0 && (
           <Badge
             variant="destructive"

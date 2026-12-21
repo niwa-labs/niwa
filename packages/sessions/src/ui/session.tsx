@@ -28,6 +28,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SessionEntry, SessionRecord } from "../contracts.ts";
+import type { SessionGoal } from "./goal.ts";
+import { GoalPanel, GoalSummaryBadge } from "./goal-panel.tsx";
 import {
   SESSION_STATE_LABEL,
   SESSION_STATE_RING,
@@ -50,6 +52,7 @@ interface SessionReadResponse {
 
 interface SessionGetResponse extends Omit<SessionEntry, "id"> {
   readonly id: string;
+  readonly goal?: SessionGoal | null;
 }
 
 export interface SessionDetailParams extends Record<string, unknown> {
@@ -188,6 +191,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const [viewer, setViewer] = useState<ViewerSummary | null>(null);
   const [managed, setManaged] = useState(id);
   const [session, setSession] = useState<SessionGetResponse | null>(null);
+  const [goal, setGoal] = useState<SessionGoal | null | undefined>(undefined);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [tail, setTail] = useState<SessionReadResponse | null>(null);
   const [readLoading, setReadLoading] = useState(true);
@@ -198,6 +202,19 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [history, setHistory] = useState<{ records: SessionRecord[]; hasEarlier: boolean }>();
   const lastTailRef = useRef<SessionReadResponse | null>(null);
+  const idRef = useRef(id);
+  idRef.current = id;
+  const managedRef = useRef(managed);
+  managedRef.current = managed;
+  const readRequestRef = useRef(0);
+  const sessionRequestRef = useRef(0);
+  const goalEpochRef = useRef(0);
+
+  const changeGoal = useCallback((next: SessionGoal | null, source?: "read" | "mutation") => {
+    // A goal mutation is newer than any parent session.get already in flight.
+    if (source === "mutation") goalEpochRef.current += 1;
+    setGoal(next);
+  }, []);
 
   const sendAction = useAction<Record<string, unknown>, { receipt: { status: string } }>("session.send");
   const resumeAction = useAction<
@@ -207,8 +224,12 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const interruptAction = useAction<{ session: string }, { interrupted: boolean }>("session.interrupt");
 
   useEffect(() => {
+    sessionRequestRef.current += 1;
+    readRequestRef.current += 1;
+    goalEpochRef.current += 1;
     setManaged(id);
     setHistory(undefined);
+    setGoal(undefined);
     lastTailRef.current = null;
   }, [id]);
 
@@ -228,6 +249,9 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const inspect = /^s-[0-9a-z-]+$/i.test(managed) && (viewer === null || viewerCan(viewer, "session.get"));
 
   const loadRead = useCallback(async () => {
+    const requestId = idRef.current;
+    const requestSeq = ++readRequestRef.current;
+    const current = () => idRef.current === requestId && readRequestRef.current === requestSeq;
     setReadError(null);
     try {
       const nextTail = await client.call<SessionReadResponse>("session.read", {
@@ -237,6 +261,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
         maxBytes: 65536,
         window: { limit: layout === "card" ? 20 : 200 },
       });
+      if (!current()) return;
       const prevTail = lastTailRef.current;
       if (prevTail !== null && nextTail !== prevTail) {
         const tailRecords = nextTail.records ?? [];
@@ -255,22 +280,33 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
       lastTailRef.current = nextTail;
       setTail(nextTail);
     } catch (err) {
+      if (!current()) return;
       setReadError(err instanceof Error ? err.message : String(err));
     } finally {
-      setReadLoading(false);
+      if (current()) setReadLoading(false);
     }
   }, [client, id, layout]);
 
   const loadSession = useCallback(async () => {
     if (!inspect) return;
+    const requestManaged = managed;
+    const requestId = idRef.current;
+    const requestSeq = ++sessionRequestRef.current;
+    const requestGoalEpoch = goalEpochRef.current;
+    const current = () =>
+      sessionRequestRef.current === requestSeq &&
+      idRef.current === requestId &&
+      managedRef.current === requestManaged;
     setSessionLoading(true);
     try {
-      const data = await client.call<SessionGetResponse>("session.get", { id: managed });
+      const data = await client.call<SessionGetResponse>("session.get", { id: requestManaged });
+      if (!current()) return;
       setSession(data);
+      if (data.goal !== undefined && goalEpochRef.current === requestGoalEpoch) setGoal(data.goal);
     } catch {
       // Unmanaged or inaccessible detail stays gracefully omitted.
     } finally {
-      setSessionLoading(false);
+      if (current()) setSessionLoading(false);
     }
   }, [client, inspect, managed]);
 
@@ -380,6 +416,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
             <StateRing state={SESSION_STATE_RING[state]} label={SESSION_STATE_LABEL[state]} />
             <code className="text-xs font-semibold">{id}</code>
             {session?.model && <Badge variant="secondary">{session.model}</Badge>}
+            <GoalSummaryBadge goal={goal} />
           </div>
           <Button
             type="button"
@@ -423,6 +460,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
           </button>
         )}
         {session?.model && <Badge variant="secondary">{session.model}</Badge>}
+        <GoalSummaryBadge goal={goal} />
         {session?.effort && (
           <span data-slot="session-effort" className="shrink-0 text-xs text-muted-foreground">
             Усилие: {session.effort}
@@ -463,6 +501,16 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
             onClose={() => setDiscussOpen(false)}
           />
         </div>
+      )}
+
+      {/^s-[0-9a-z-]+$/i.test(managed) && (
+        <GoalPanel
+          sessionId={managed}
+          goal={goal}
+          viewer={viewer}
+          sessionState={state}
+          onChange={changeGoal}
+        />
       )}
 
       {brokenMcp.length > 0 && (

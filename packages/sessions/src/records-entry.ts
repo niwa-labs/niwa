@@ -21,6 +21,7 @@ export {
   SessionDetached,
   SessionDispatchDue,
   SessionEnded,
+  SessionGoal,
   SessionInputSending,
   SessionMarked,
   SessionMcpStatus,
@@ -53,6 +54,17 @@ export { hydrateSettledResult, hydrateTurnResult } from "./hydrate.ts";
 export {
   BelongingSchema,
   BoxProfileSummarySchema,
+  GoalCommandCheckSchema,
+  GoalCreateSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchSchema,
+  GoalRequestSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
   OpenQuestionSchema,
   OperationInspectResultSchema,
   OperationMilestoneSchema,
@@ -123,6 +135,10 @@ export {
   sessionBelong,
   sessionCompact,
   sessionGet,
+  sessionGoalClear,
+  sessionGoalCreate,
+  sessionGoalGet,
+  sessionGoalPatch,
   sessionEnd,
   sessionHandoff,
   sessionInterrupt,
@@ -142,6 +158,19 @@ export {
   sessionStart,
 } from "./actions.ts";
 export type { TurnWaitRequest } from "./actions.ts";
+export type {
+  Goal,
+  GoalCommandCheck,
+  GoalCreateInput,
+  GoalExecutionWait,
+  GoalExecutionWaitReason,
+  GoalLastVerification,
+  GoalPatchInput,
+  GoalRequest,
+  GoalStatus,
+  GoalStatusReason,
+  GoalVerificationMode,
+} from "./contracts.ts";
 export { isMissingSessionMessage, SESSION_NOT_FOUND_CODE, SUBMIT_ANSWER_ACTION, ZERO_TURN_MISSING_SESSION } from "./ask.ts";
 export { NiwaSessionIdSchema, SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 export type { NiwaSessionId, SessionRef } from "./identity.ts";

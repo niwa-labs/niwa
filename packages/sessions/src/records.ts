@@ -46,6 +46,7 @@ import {
   ToolDeltaCoverageSchema,
   ToolDeltaEntrySchema,
   ToolDeltaRoundSchema,
+  GoalSchema,
 } from "./contracts.ts";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
@@ -309,6 +310,27 @@ export const SessionEnded = record(
     session: SessionRefSchema,
     /** Why it ended, when there is a reason to give. */
     reason: z.string().optional(),
+  }),
+);
+
+/**
+ * A session goal snapshot, as the harness reported it or as an operator set it.
+ *
+ * The snapshots are folded into the session's goal projection by `updatedAt`: a snapshot older than
+ * the projection is kept in the journal but never replaces it, and a cleared goal (`goal: null`)
+ * keeps its `updatedAt` so a stale snapshot arriving later cannot revive it.
+ */
+export const SessionGoal = record(
+  "session.goal",
+  z.object({
+    /** The session the goal belongs to. */
+    session: SessionRefSchema,
+    /** The goal snapshot, or null when the goal was cleared. */
+    goal: GoalSchema.nullable(),
+    /** The id of the goal the snapshot belongs to, when known (the cleared goal's id for a clear). */
+    goalId: z.string().min(1).optional(),
+    /** The snapshot's monotonic epoch: the goal's `updatedAt`, or the time of a clear. */
+    updatedAt: z.number().int().nonnegative(),
   }),
 );
 
@@ -794,6 +816,7 @@ export const SESSION_TYPES = [
   SessionMcpStatus,
   SessionUnknownVariant,
   SessionCompacted,
+  SessionGoal,
   SessionDetached,
   SessionEnded,
   SessionTransferred,

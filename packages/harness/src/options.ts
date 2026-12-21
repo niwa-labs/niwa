@@ -15,6 +15,8 @@
 
 import { z } from "zod";
 
+export * from "./goal.ts";
+
 /** The name of a block: the key in workflow session options, `session.start` and on the command line. */
 export const OptionsBlockNameSchema = z
   .string()

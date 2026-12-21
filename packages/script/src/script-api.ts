@@ -77,6 +77,96 @@ export interface ScriptTurnsWaited<T extends readonly ScriptTurn<any>[] = readon
 /** The value a list of turn handles answers with: the union of the value types of its handles. */
 export type TurnValue<T extends readonly ScriptTurn<any>[]> = T[number] extends ScriptTurn<infer V> ? V : never;
 export interface ScriptRetryEffect { readonly name: "retry"; readonly maxAttempts: number }
+/** Goal lifecycle status, as the canonical Goal schema returns it. */
+export type ScriptGoalStatus = "active" | "paused" | "blocked" | "complete" | "budget_limited" | "usage_limited";
+/** Why a goal left active; unknown future reasons are preserved as text. */
+export type ScriptGoalStatusReason = {
+  [S in ScriptGoalStatus]: { readonly status: S; readonly reason: string };
+}[ScriptGoalStatus];
+export type ScriptGoalVerificationMode = "none" | "evaluator" | "subagent";
+/** The result of one command run by operator verification. */
+export interface ScriptGoalCommandCheck {
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly passed: boolean;
+  readonly outputExcerpt?: string;
+  readonly fullOutputRef?: string;
+  readonly totalBytes?: number;
+  readonly totalChars?: number;
+  readonly readHint?: string;
+  readonly readFull?: string;
+}
+/** The last operator verification of a goal. */
+export interface ScriptGoalLastVerification {
+  readonly backend: "command" | "evaluator" | "subagent";
+  readonly verdict: "met" | "not_met" | "impossible" | "inconclusive";
+  readonly reason: string;
+  readonly missing: string[];
+  readonly notMetStreak: number;
+  readonly at: number;
+  readonly commandCheck?: ScriptGoalCommandCheck;
+}
+/** Why an active goal is not executing right now. */
+export type ScriptGoalExecutionWaitReason =
+  | "questionnaire"
+  | "permission"
+  | "plan"
+  | "required_background"
+  | "automation_owner_conflict"
+  | "dependency_unavailable"
+  | "verification"
+  | "unknown";
+export interface ScriptGoalExecutionWait { readonly reason: ScriptGoalExecutionWaitReason; readonly sinceMs: number }
+/** The canonical Session Goal returned by get/create/patch. */
+export interface ScriptGoal {
+  readonly goalId: string;
+  readonly sessionId: string;
+  readonly objective: string;
+  readonly status: ScriptGoalStatus;
+  readonly statusReason: ScriptGoalStatusReason | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly tokensUsed: number;
+  readonly turnsUsed: number;
+  readonly timeUsedSeconds: number;
+  readonly tokenBudget: number | null;
+  readonly turnBudget: number | null;
+  readonly timeBudgetSeconds: number | null;
+  readonly verifyCommand: string | null;
+  readonly verifyTimeoutSeconds: number | null;
+  readonly verificationMode: ScriptGoalVerificationMode | null;
+  readonly lastVerification?: ScriptGoalLastVerification;
+  readonly hasKickoffAttachments: boolean;
+  readonly executionWait: ScriptGoalExecutionWait | null;
+}
+/** Goal fields attached to a session start or turn, or given when creating a goal. */
+export interface ScriptGoalPrompt {
+  objective?: string;
+  tokenBudget?: number | null;
+  turnBudget?: number | null;
+  timeBudgetSeconds?: number | null;
+  verifyCommand?: string | null;
+  verifyTimeoutSeconds?: number | null;
+  verificationMode?: ScriptGoalVerificationMode | null;
+}
+/** What `goal.create` takes: an objective and optional limits or verification policy. */
+export interface ScriptGoalCreateOptions extends ScriptGoalPrompt {
+  objective: string;
+  deferKickoff?: boolean;
+}
+/** What `goal.patch` takes: the status, objective, limits or verification policy to change. */
+export interface ScriptGoalPatchOptions {
+  status?: ScriptGoalStatus;
+  objective?: string;
+  tokenBudget?: number | null;
+  turnBudget?: number | null;
+  timeBudgetSeconds?: number | null;
+  verifyCommand?: string | null;
+  verifyTimeoutSeconds?: number | null;
+  verificationMode?: ScriptGoalVerificationMode | null;
+}
 export interface ScriptSession {
   readonly id: string;
   readonly ref: string;
@@ -87,19 +177,26 @@ export interface ScriptSession {
   /** Send one prompt and wait for its answer (step-by-step alias of `ask`). */
   turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<import("zod").z.output<S>>;
   turn(prompt: SessionPrompt, options?: { key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
-  send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: undefined }): Promise<ScriptTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema?: undefined }): Promise<ScriptTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   /** Start a tracked turn without blocking; wait later via `turn.wait()` or `wait.any({ kind: "turn", turn })`. */
-  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
-  startTurn(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: undefined }): Promise<ScriptTurn<string>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema?: undefined }): Promise<ScriptTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; goal?: ScriptGoalPrompt; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   /** Interrupt the active turn of this session. */
   interrupt(options?: CallOptions): Promise<{ interrupted: boolean }>;
   /** Compact the session's conversation context while idle (e.g., while prompt cache is warm). */
   compact(
     options?: CallOptions & { customInstructions?: string },
   ): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
+  /** Read, create, patch or clear this session's operator-owned goal. */
+  readonly goal: {
+    get(options?: CallOptions): Promise<{ goal: ScriptGoal | null }>;
+    create(input: ScriptGoalCreateOptions, options?: CallOptions): Promise<{ goal: ScriptGoal }>;
+    patch(input: ScriptGoalPatchOptions, options?: CallOptions): Promise<{ goal: ScriptGoal }>;
+    clear(options?: CallOptions): Promise<{ cleared: boolean }>;
+  };
   /** End this session (idempotent on repeated calls and cache replay). */
   end(options?: CallOptions): Promise<void>;
   /** Supports `await using s = await sessions.open(...)` (idempotent on cache replay). */
@@ -178,6 +275,8 @@ export interface SessionOptions extends ScriptHarnessBlocks {
   cwd?: string;
   /** How long a turn of the session may go with no progress before it counts as stuck: kept in the record of the session. */
   stuckAfter?: Duration;
+  /** Operator-owned Session Goal attached to this session's start. */
+  goal?: ScriptGoalPrompt;
   /** Run the session in a new git worktree; removed at the end when clean with no new commit, else the answer carries `worktree`. */
   worktree?: true | { repo?: string; base?: string; description?: string };
   /**
@@ -384,7 +483,7 @@ export interface ScriptApi {
   call(name: string, input: unknown, opts?: CallOptions): Promise<any>;
   /** `niwa.task.create(input, { key })` is `call("task.create", input, { key })`; also carries workflow helpers. */
   niwa: ScriptClient;
-  session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "end" | typeof Symbol.asyncDispose> & PromiseLike<ScriptSession>;
+  session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "compact" | "goal" | "end" | typeof Symbol.asyncDispose> & PromiseLike<ScriptSession>;
   /** Step-by-step session handle supporting `await using s = await sessions.open(...)`. */
   sessions: {
     open(options: TrackedSessionOptions): Promise<ScriptSession>;

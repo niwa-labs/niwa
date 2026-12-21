@@ -7,6 +7,10 @@ import type {
   BoxItem,
   CallOptions,
   Duration,
+  ScriptGoal,
+  ScriptGoalCreateOptions,
+  ScriptGoalPatchOptions,
+  ScriptGoalPrompt,
   ScriptPromptAttachment,
   ScriptRetryEffect,
   ScriptSession,
@@ -51,6 +55,8 @@ export interface ScheduledTurnBaseOptions {
   label?: string;
   /** Keep a `{ mode: "fresh" }` session open after the turn instead of ending it. */
   keepOpen?: boolean;
+  /** Operator-owned Session Goal attached when a fresh session is started. */
+  goal?: ScriptGoalPrompt;
 }
 
 /** Result of a freeform scheduled turn (no forced JSON wrapper). */
@@ -307,6 +313,17 @@ function makeSessionHandle(params: {
       opts,
     ) as Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
 
+  const goal: ScriptSession["goal"] = {
+    get: (opts?: CallOptions) =>
+      g.call("session.goal.get", { session: id }, opts) as Promise<{ goal: ScriptGoal | null }>,
+    create: (input: ScriptGoalCreateOptions, opts?: CallOptions) =>
+      g.call("session.goal.create", { session: id, ...input }, opts) as Promise<{ goal: ScriptGoal }>,
+    patch: (input: ScriptGoalPatchOptions, opts?: CallOptions) =>
+      g.call("session.goal.patch", { session: id, ...input }, opts) as Promise<{ goal: ScriptGoal }>,
+    clear: (opts?: CallOptions) =>
+      g.call("session.goal.clear", { session: id }, opts) as Promise<{ cleared: boolean }>,
+  };
+
   return {
     id,
     ref,
@@ -317,6 +334,7 @@ function makeSessionHandle(params: {
     startTurn: sendTurn as ScriptSession["startTurn"],
     interrupt: interruptTurn,
     compact: compactSession,
+    goal,
     end: endSession,
     async [Symbol.asyncDispose]() {
       if (!autoClose) return;
@@ -365,6 +383,7 @@ async function startSession(
       ...(options.tools === undefined ? {} : { tools: options.tools }),
       ...(options.visible === undefined ? {} : { visible: { actions: [...options.visible] } }),
       ...(options.box === undefined ? {} : { box: options.box }),
+      ...(options.goal === undefined ? {} : { goal: options.goal }),
       ...(persistent ? { persistent: true } : {}),
     },
     stepOpts("start"),

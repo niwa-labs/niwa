@@ -35,6 +35,7 @@ export const mcodeSides: SideCapabilities = {
     tools: { niwaOnly: false, allow: false },
     attachments: MCODE_ATTACHMENTS,
     delegation: true,
+    goal: true,
   },
 };
 
@@ -53,6 +54,7 @@ export function mcodeCapabilities(): KindCapabilities {
       tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
       attachments: { image: ADMITTED, file: UNSUPPORTED },
       delegation: ADMITTED,
+      goal: ADMITTED,
     },
     insert: NO_INSERT,
   };

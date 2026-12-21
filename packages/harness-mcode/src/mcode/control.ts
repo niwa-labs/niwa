@@ -25,10 +25,12 @@ import {
   SystemAppendStore,
   Unavailable,
   Unsupported,
+  VariantNameSchema,
   describeToolsMode,
   deliveredFailure,
   modeOf,
   modelName,
+  rawJson,
   readBoundedImageFile,
   requireAttachments,
   requireLaunch,
@@ -43,6 +45,7 @@ import type {
   DelegationControl,
   DeliveryReceipt,
   Dispatch,
+  GoalControl,
   HarnessId,
   HarnessModel,
   LaunchCapabilities,
@@ -111,6 +114,19 @@ import {
   DelegationStopResult as DelegationStopResultSchema,
   DelegationTranscriptResult as DelegationTranscriptResultSchema,
   EXTENSIONS_META,
+  GOAL_CAPABILITIES_META,
+  GOAL_CLEAR,
+  GOAL_CREATE,
+  GOAL_GET,
+  GOAL_PATCH,
+  GOAL_PROMPT_META,
+  GOAL_PROMPT_META_ALIAS,
+  GoalClearResultSchema,
+  GoalCreateOptionsSchema,
+  GoalGetResultSchema,
+  GoalPatchOptionsSchema,
+  GoalPromptSchema,
+  GoalResultSchema,
   MCODE_ACP_PROTOCOL,
   MODEL_META,
   McodeAgentNotification,
@@ -124,10 +140,16 @@ import {
   delegationMessageParams,
   delegationStopParams,
   delegationTranscriptParams,
+  goalCapabilitiesOf,
+  goalClearParams,
+  goalCreateParams,
+  goalGetParams,
+  goalPatchParams,
   informationalMetaOf,
   isThinkingEffortSuppressed,
   mcodeTurnUsage,
   parseMcodePromptResponse,
+  parseGoalSnapshot,
   parseModelSelector,
   parseSessionModelCatalog,
   parseSessionModels,
@@ -140,6 +162,14 @@ import type {
   DelegationMessageResult,
   DelegationStopResult,
   DelegationTranscriptResult,
+  Goal,
+  GoalCapabilities,
+  GoalClearResult,
+  GoalCreateOptions,
+  GoalGetResult,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalResult,
   McodeModelMeta,
   McodePermissionMode,
   McodePromptUsage,
@@ -228,6 +258,9 @@ export type PermissionPolicy =
 
 /** A `SessionControl` that can also stop what it started. */
 export interface McodeSessionControl extends SessionControl {
+  /** Live Session Goal control; every call refuses with Unsupported when the agent does not advertise it. */
+  readonly goal: GoalControl;
+
   /** Stops a session and lets it go: the contract's release of one session. */
   close(id: SessionId): Promise<void>;
 
@@ -515,9 +548,31 @@ export interface TurnResult {
 }
 
 /** A message that waits behind the running turn. */
+interface GoalPromptMeta {
+  readonly key: string;
+  readonly value: Record<string, unknown>;
+  readonly objective: string | undefined;
+  /** Canonical signature of the prompt options, to recognize an identical transport retry. */
+  readonly signature: string;
+}
+
+/** A one-shot goal prompt that may have reached the agent; kept for idempotent transport recovery. */
+interface GoalPromptAttempt {
+  readonly signature: string;
+  readonly prompt: string;
+  readonly objective: string | undefined;
+  readonly baselineGoalId: string | null;
+}
+
+/** The identity of a prompt's content for one-shot goal retry recovery: its text and attachments. */
+function goalPromptKey(text: string, attachments?: readonly Record<string, unknown>[]): string {
+  return JSON.stringify([text, attachments ?? []]);
+}
+
 interface QueuedMessage {
   readonly text: string;
   readonly attachments?: readonly Record<string, unknown>[];
+  readonly goalMeta?: GoalPromptMeta;
   /** The turn this message will run as: the receipt named it. */
   readonly turn: number;
   /** A question waits for the answer of its turn; a plain message does not. */
@@ -635,6 +690,18 @@ export class MinimaxAcpSession {
   statusable = false;
   /** The extension methods advertised by the agent in its `initialize` reply. */
   advertisedMethods: ReadonlySet<string> = new Set();
+  /** Goal capabilities advertised in the `initialize` reply (version 1 only); absent when unsupported. */
+  goalCapabilities: GoalCapabilities | undefined;
+  /** The latest goal snapshot of the session, when goals are served. */
+  goal: Goal | undefined;
+  /** Goal ids this session has cleared or replaced; a late snapshot of one never revives it. */
+  readonly clearedGoalIds = new Set<string>();
+  /** Whether `session/cancel` was sent while a goal was active and the server pauses goals on cancel. */
+  goalCancelRequested = false;
+  /** A one-shot goal prompt whose write is in flight. */
+  goalAttemptInFlight: GoalPromptAttempt | undefined;
+  /** A one-shot goal prompt whose send outcome was ambiguous; the next matching send checks goal/get. */
+  ambiguousGoalPrompt: GoalPromptAttempt | undefined;
   nativeTurnId: string | undefined;
   recoveringNativeTurn = false;
   subscriptionExhausted = false;
@@ -719,6 +786,11 @@ export class MinimaxAcpSession {
    * some on Ncode, or always on upstream mcode.
    */
   hasMarkedServers = false;
+
+  /** Whether the session currently has an active goal. */
+  hasActiveGoal(): boolean {
+    return this.goal?.status === "active";
+  }
 
   constructor(
     readonly child: AgentProcess,
@@ -862,6 +934,7 @@ export class MinimaxAcpSession {
 
   beginTurn(turn: number, structured = false): void {
     this.current = turn;
+    this.goalCancelRequested = false;
     this.nativeTurnId = this.recoverDetached ? randomUUID() : undefined;
     this.recoveringNativeTurn = false;
     this.subscriptionExhausted = false;
@@ -925,10 +998,20 @@ export class MinimaxAcpSession {
   /** The agent answered the prompt: the turn ended. */
   endTurn(result: TurnResult): void {
     const usage = mcodeTurnUsage(result.usage, result.turn, this.lastModel);
+    const pausedGoal =
+      result.stopReason === "cancelled" &&
+      (this.goalCancelRequested ||
+        (this.goal?.status === "paused" && this.goal.statusReason?.reason === "user_requested"));
+    this.goalCancelRequested = false;
     // Only an answer that says the turn ended of itself completed it; a cancel, a refusal or a limit did not.
     if (result.stopReason === STOP_TURN) {
       this.settle("completed", {
         ...(this.structured ? {} : { answer: result.text }),
+        ...(usage === undefined ? {} : { usage }),
+      });
+    } else if (pausedGoal) {
+      // Cancelling a turn that pauses its goal is a clean pause, never a retryable failure.
+      this.settle("completed", {
         ...(usage === undefined ? {} : { usage }),
       });
     } else {
@@ -980,7 +1063,7 @@ export class MinimaxAcpSession {
     const settled = this.awaitTurn();
     if (next.ask === undefined) settled.catch(() => undefined);
     else settled.then(next.ask.resolve, next.ask.reject);
-    this.sendPrompt(next.text, next.attachments);
+    this.sendPrompt(next.text, next.attachments, next.goalMeta);
   }
 
   /** The child is gone: everyone waiting is released, the watchers are told to finish. */
@@ -1005,27 +1088,38 @@ export class MinimaxAcpSession {
     if (this.ended) return Promise.reject(new Error("the mcode process is gone"));
     return new Promise<TurnResult>((resolve, reject) => {
       let grace: ReturnType<typeof setTimeout> | undefined;
-      const timer = setTimeout(() => {
-        if (this.turnWaiters !== waiters) return;
-        const overdue = new Error("the turn did not end in time");
-        this.overdue = overdue;
-        const cancelledAt = Date.now();
-        this.notify("session/cancel", { sessionId: this.nativeId });
-        // A cancelled turn is answered with cancelled to what it still asks, as ACP wants.
-        this.cancelAsking();
-        this.emit({ kind: "activity", at: Date.now(), detail: "the turn did not end in time: it was cancelled" });
-        grace = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = (delayMs: number): void => {
+        timer = setTimeout(() => {
           if (this.turnWaiters !== waiters) return;
-          if (this.follow !== undefined) {
-            this.turnWaiters = undefined;
-            waiters.reject(overdue);
-            this.emit({ kind: "activity", at: Date.now(), detail: "the cancelled turn was not let go: it is followed" });
-            this.follow(this.current, cancelledAt);
+          // A goal that is active owns the turn's lifetime: its budgets, not the client turn
+          // timer, decide when it ends. Never auto-cancel a goal that outlives the default timer.
+          if (this.hasActiveGoal()) {
+            arm(Math.max(1, Math.min(this.turnTimeoutMs, 60_000)));
             return;
           }
-          this.failTurn(overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
-        }, this.cancelGraceMs);
-      }, this.turnTimeoutMs);
+          const overdue = new Error("the turn did not end in time");
+          this.overdue = overdue;
+          const cancelledAt = Date.now();
+          this.notify("session/cancel", { sessionId: this.nativeId });
+          // A cancelled turn is answered with cancelled to what it still asks, as ACP wants.
+          this.cancelAsking();
+          this.emit({ kind: "activity", at: Date.now(), detail: "the turn did not end in time: it was cancelled" });
+          grace = setTimeout(() => {
+            if (this.turnWaiters !== waiters) return;
+            if (this.follow !== undefined) {
+              this.turnWaiters = undefined;
+              waiters.reject(overdue);
+              this.emit({ kind: "activity", at: Date.now(), detail: "the cancelled turn was not let go: it is followed" });
+              this.follow(this.current, cancelledAt);
+              return;
+            }
+            this.failTurn(overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
+          }, this.cancelGraceMs);
+        }, delayMs);
+        timer.unref?.();
+      };
+      arm(this.turnTimeoutMs);
       const waiters: TurnWaiters = {
         resolve: (result) => {
           clearTimeout(timer);
@@ -1044,6 +1138,13 @@ export class MinimaxAcpSession {
 
   /** Send a notification; a child that is stopping or gone is not written to. */
   notify(method: string, params: Record<string, unknown>): void {
+    if (
+      method === "session/cancel" &&
+      this.goal?.status === "active" &&
+      this.goalCapabilities?.cancelPausesGoal === true
+    ) {
+      this.goalCancelRequested = true;
+    }
     this.client.notify(method, params);
   }
 
@@ -1051,19 +1152,33 @@ export class MinimaxAcpSession {
   sendPrompt(
     text: string,
     attachments?: readonly Record<string, unknown>[],
+    goalMeta?: GoalPromptMeta,
   ): { readonly dispatch: Dispatch; readonly error: string } | undefined {
     this.materialized = true;
     const turn = this.current;
     let failed: { readonly dispatch: Dispatch; readonly error: string } | undefined;
     const turnIdMetaKey = this.dialect.turnIdMetaKey;
+    const meta = {
+      ...(this.nativeTurnId === undefined || turnIdMetaKey === undefined
+        ? {}
+        : { [turnIdMetaKey]: this.nativeTurnId }),
+      ...(goalMeta === undefined ? {} : { [goalMeta.key]: goalMeta.value }),
+    };
+    this.goalAttemptInFlight =
+      goalMeta === undefined
+        ? undefined
+        : {
+            signature: goalMeta.signature,
+            prompt: goalPromptKey(text, attachments),
+            objective: goalMeta.objective,
+            baselineGoalId: this.goal?.goalId ?? null,
+          };
     this.client.send(
       "session/prompt",
       {
         sessionId: this.nativeId,
         prompt: buildPromptBlocks(text, attachments),
-        ...(this.nativeTurnId === undefined || turnIdMetaKey === undefined
-          ? {}
-          : { _meta: { [turnIdMetaKey]: this.nativeTurnId } }),
+        ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
       },
       (outcome) => {
         if (
@@ -1146,7 +1261,7 @@ export interface MinimaxControlInternals {
     label: string,
   ) => Promise<Record<string, unknown>>;
   readonly unavailable: (ability: string, detail: string) => Unavailable;
-  readonly attachIdle: (id: SessionId, plan: Omit<ResumeOptions, "prompt">) => Promise<void>;
+  readonly attachIdle: (id: SessionId, plan: Omit<ResumeOptions, "prompt" | "goal">) => Promise<void>;
 }
 
 export function createMinimaxAcpControl(
@@ -1247,6 +1362,139 @@ export function createMinimaxAcpControl(
     }
   }
 
+  // -- session goals --------------------------------------------------------
+
+  function goalGate(session: MinimaxAcpSession, method: string): GoalCapabilities {
+    const caps = session.goalCapabilities;
+    if (caps === undefined) {
+      throw new Unsupported(
+        harnessId,
+        "control",
+        "goal",
+        `this agent advertises no ${GOAL_CAPABILITIES_META}`,
+      );
+    }
+    if (!session.advertisedMethods.has(method)) {
+      throw new Unsupported(harnessId, "control", "goal", `this agent advertises no ${method}`);
+    }
+    return caps;
+  }
+
+  function refuseGoalFeature(detail: string): never {
+    throw new Unsupported(harnessId, "control", "goal", detail);
+  }
+
+  function gateGoalFields(
+    caps: GoalCapabilities,
+    fields: GoalPrompt | GoalCreateOptions | GoalPatchOptions,
+  ): void {
+    if (fields.tokenBudget !== undefined && !caps.perGoalLimits.includes("tokenBudget")) {
+      refuseGoalFeature("tokenBudget is not one of its per-goal limits");
+    }
+    if (fields.turnBudget !== undefined && !caps.perGoalLimits.includes("turnBudget")) {
+      refuseGoalFeature("turnBudget is not one of its per-goal limits");
+    }
+    if (fields.timeBudgetSeconds !== undefined && !caps.perGoalLimits.includes("timeBudgetSeconds")) {
+      refuseGoalFeature("timeBudgetSeconds is not one of its per-goal limits");
+    }
+    if ((fields.verifyCommand !== undefined || fields.verifyTimeoutSeconds !== undefined) && !caps.verifyCommand) {
+      refuseGoalFeature("verifyCommand is not supported");
+    }
+    if (fields.verificationMode !== undefined) {
+      if (caps.verificationModes.length === 0) refuseGoalFeature("verificationMode is not supported");
+      if (
+        fields.verificationMode !== null &&
+        !caps.verificationModes.includes(fields.verificationMode)
+      ) {
+        refuseGoalFeature(
+          `verificationMode "${fields.verificationMode}" is not one of ${caps.verificationModes.join(", ")}`,
+        );
+      }
+    }
+    if ("deferKickoff" in fields && fields.deferKickoff === true && !caps.deferKickoff) {
+      refuseGoalFeature("deferKickoff is not supported");
+    }
+  }
+
+  function emitGoal(
+    session: MinimaxAcpSession,
+    goal: Goal | null,
+    at: number,
+    goalId?: string,
+  ): void {
+    session.emit({
+      kind: "goal",
+      at,
+      goal,
+      ...(goalId === undefined ? {} : { goalId }),
+    });
+  }
+
+  /** Apply a newer goal snapshot; out-of-order snapshots are dropped by the monotonic epoch. */
+  function applyGoalSnapshot(session: MinimaxAcpSession, goal: Goal, at: number): boolean {
+    if (session.clearedGoalIds.has(goal.goalId)) return false;
+    const current = session.goal;
+    if (
+      current !== undefined &&
+      goal.goalId === current.goalId &&
+      goal.updatedAt <= current.updatedAt
+    ) {
+      return false;
+    }
+    if (current !== undefined && goal.goalId !== current.goalId) session.clearedGoalIds.add(current.goalId);
+    session.goal = goal;
+    emitGoal(session, goal, at);
+    return true;
+  }
+
+  /** Apply a goal clear; a clear for a different goal id is stale and dropped. */
+  function applyGoalClear(
+    session: MinimaxAcpSession,
+    goalId: string | undefined,
+    at: number,
+    options?: { readonly emit?: boolean },
+  ): boolean {
+    const current = session.goal;
+    if (goalId !== undefined && current !== undefined && current.goalId !== goalId) return false;
+    const clearedId = goalId ?? current?.goalId;
+    const changed = current !== undefined;
+    if (clearedId !== undefined) session.clearedGoalIds.add(clearedId);
+    session.goal = undefined;
+    session.goalCancelRequested = false;
+    if (changed || options?.emit === true) emitGoal(session, null, at, clearedId);
+    return true;
+  }
+
+  function applyGoalUpdate(
+    session: MinimaxAcpSession,
+    params: { readonly sessionId: string; readonly goal: unknown; readonly goalId?: string },
+    at: number,
+  ): void {
+    if (session.goalCapabilities === undefined) {
+      emitUnknown(session, {
+        protocol,
+        variant: VariantNameSchema.parse("mcode/session/goal_update"),
+        raw: rawJson(params),
+      });
+      return;
+    }
+    if (session.nativeId !== "" && params.sessionId !== session.nativeId) return;
+    if (params.goal === null) {
+      applyGoalClear(session, params.goalId, at, { emit: true });
+      return;
+    }
+    const goal = parseGoalSnapshot(params.goal);
+    if (goal === undefined) {
+      emitUnknown(session, {
+        protocol,
+        variant: VariantNameSchema.parse("mcode/session/goal_update"),
+        raw: rawJson(params),
+      });
+      return;
+    }
+    applyGoalSnapshot(session, goal, at);
+  }
+
   function refuse(session: MinimaxAcpSession, requestId: RequestId, method: string): void {
     session.client.refuse(requestId, -32601, `niwa does not serve ${method}`);
   }
@@ -1319,9 +1567,11 @@ export function createMinimaxAcpControl(
       case "mcp/message":
       case "mcode/session/current_session_update":
       case "mcode/session/queue_update":
-      case "mcode/session/goal_update":
       case "mcode/session/delegation_update":
         session.emit({ kind: "activity", at, detail: notification.method });
+        return;
+      case "mcode/session/goal_update":
+        applyGoalUpdate(session, notification.params, at);
         return;
       default:
         assertNever(notification, `${dialect.harnessLabel} ACP notification`);
@@ -1720,6 +1970,7 @@ export function createMinimaxAcpControl(
     );
     const initMeta = McodeInitializeMeta.safeParse(initialized["_meta"]);
     session.advertisedMethods = new Set(initMeta.success ? initMeta.data[EXTENSIONS_META].methods : []);
+    session.goalCapabilities = goalCapabilitiesOf(initialized);
     session.steerable = servesSteer(initialized);
     dialect.verifyInitialize(harnessId, binary, ability, initialized, session, tools, requireIdle, dialectHelpers);
 
@@ -1828,6 +2079,95 @@ export function createMinimaxAcpControl(
     }
   }
 
+  function promptGoalKey(caps: GoalCapabilities): string {
+    if (caps.promptMetaKeys.length === 0) {
+      refuseGoalFeature("this agent advertises no goal prompt _meta key");
+    }
+    if (caps.promptMetaKeys.includes(GOAL_PROMPT_META)) return GOAL_PROMPT_META;
+    if (caps.promptMetaKeys.includes(GOAL_PROMPT_META_ALIAS)) return GOAL_PROMPT_META_ALIAS;
+    return caps.promptMetaKeys[0]!;
+  }
+
+  /** Gate and build the one-shot goal `_meta` of a `session/prompt`, or none when no goal was asked for. */
+  function prepareGoalPrompt(
+    session: MinimaxAcpSession,
+    goal: GoalPrompt | undefined,
+    ability: string,
+  ): GoalPromptMeta | undefined {
+    if (goal === undefined) return undefined;
+    const caps = session.goalCapabilities;
+    if (caps === undefined || !session.advertisedMethods.has(GOAL_GET)) {
+      throw new Unsupported(
+        harnessId,
+        "control",
+        "goal",
+        caps === undefined
+          ? `this agent advertises no ${GOAL_CAPABILITIES_META}, so a one-shot goal prompt cannot be sent`
+          : `this agent advertises no ${GOAL_GET}, so a one-shot goal prompt cannot be checked`,
+      );
+    }
+    const prompt = GoalPromptSchema.parse(goal);
+    gateGoalFields(caps, prompt);
+    const key = promptGoalKey(caps);
+    const value: Record<string, unknown> = {};
+    if (prompt.objective !== undefined) value["objective"] = prompt.objective;
+    if (prompt.tokenBudget !== undefined) value["tokenBudget"] = prompt.tokenBudget;
+    if (prompt.turnBudget !== undefined) value["turnBudget"] = prompt.turnBudget;
+    if (prompt.timeBudgetSeconds !== undefined) value["timeBudgetSeconds"] = prompt.timeBudgetSeconds;
+    if (prompt.verifyCommand !== undefined) value["verifyCommand"] = prompt.verifyCommand;
+    if (prompt.verifyTimeoutSeconds !== undefined) value["verifyTimeoutSeconds"] = prompt.verifyTimeoutSeconds;
+    if (prompt.verificationMode !== undefined) value["verificationMode"] = prompt.verificationMode;
+    return {
+      key,
+      value,
+      objective: prompt.objective,
+      signature: JSON.stringify(prompt),
+    };
+  }
+
+  /**
+   * Transport recovery for a one-shot goal prompt: only a matching retry after an ambiguous write
+   * asks goal/get, and only a goal other than the one already known before that attempt is treated
+   * as its delivery. An ordinary initial send always sends its prompt.
+   */
+  async function oneShotGoalAlreadyExists(
+    session: MinimaxAcpSession,
+    goalMeta: GoalPromptMeta,
+    prompt: string,
+    ability: string,
+  ): Promise<boolean> {
+    const attempt = session.ambiguousGoalPrompt;
+    if (
+      attempt === undefined ||
+      attempt.signature !== goalMeta.signature ||
+      attempt.prompt !== prompt
+    ) {
+      if (attempt !== undefined) session.ambiguousGoalPrompt = undefined;
+      return false;
+    }
+    goalGate(session, GOAL_GET);
+    const result = await request(
+      session,
+      GOAL_GET,
+      goalGetParams({ sessionId: session.nativeId }),
+      GOAL_GET,
+    ).catch((error: unknown) => {
+      throw refusal(ability, error);
+    });
+    const parsed = GoalGetResultSchema.safeParse(result);
+    if (!parsed.success) throw unavailable(ability, `${GOAL_GET} answered a shape this side cannot read`);
+    session.ambiguousGoalPrompt = undefined;
+    const existing = parsed.data.goal;
+    if (existing === null) {
+      applyGoalClear(session, undefined, Date.now());
+      return false;
+    }
+    applyGoalSnapshot(session, existing, Date.now());
+    if (existing.goalId === attempt.baselineGoalId) return false;
+    if (goalMeta.objective !== undefined && existing.objective !== goalMeta.objective) return false;
+    return true;
+  }
+
   async function queueTurn(
     session: MinimaxAcpSession,
     text: string,
@@ -1866,6 +2206,7 @@ export function createMinimaxAcpControl(
     text: string,
     attachments?: readonly Record<string, unknown>[],
     ability: string = "send",
+    goalMeta?: GoalPromptMeta,
   ): Promise<DeliveryReceipt> {
     const at = Date.now();
     const turn = session.reserveTurn();
@@ -1873,15 +2214,25 @@ export function createMinimaxAcpControl(
       session.queued.push({
         text,
         ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+        ...(goalMeta === undefined ? {} : { goalMeta }),
         turn,
       });
       return { status: "queued", turn, at };
     }
     session.beginTurn(turn);
     session.awaitTurn().catch(() => undefined);
-    const failed = session.sendPrompt(text, attachments);
+    const failed = session.sendPrompt(text, attachments, goalMeta);
+    const goalAttempt = session.goalAttemptInFlight;
+    const promoteGoalAttempt = (): void => {
+      if (goalAttempt !== undefined) session.ambiguousGoalPrompt = goalAttempt;
+      session.goalAttemptInFlight = undefined;
+    };
     if (failed !== undefined) {
-      if (failed.dispatch === "unsent") throw new InputNotSent(harnessId, ability, failed.error);
+      if (failed.dispatch === "unsent") {
+        session.goalAttemptInFlight = undefined;
+        throw new InputNotSent(harnessId, ability, failed.error);
+      }
+      promoteGoalAttempt();
       throw new InputPossiblySent(harnessId, ability, failed.error);
     }
     let accepted: "taken" | "slow";
@@ -1891,6 +2242,7 @@ export function createMinimaxAcpControl(
         sleep(callTimeoutMs).then(() => "slow" as const),
       ]);
     } catch (error) {
+      session.goalAttemptInFlight = undefined;
       const reason = error instanceof Error ? error.message : String(error);
       if (session.running && session.current === turn) {
         session.failTurn(
@@ -1904,12 +2256,14 @@ export function createMinimaxAcpControl(
       throw new InputNotSent(harnessId, ability, reason);
     }
     if (accepted === "slow") {
+      promoteGoalAttempt();
       throw new InputPossiblySent(
         harnessId,
         ability,
         `the agent's input did not take the message within ${callTimeoutMs} ms; part of it may have been read`,
       );
     }
+    session.goalAttemptInFlight = undefined;
     return { status: "started", turn, at };
   }
 
@@ -1925,11 +2279,36 @@ export function createMinimaxAcpControl(
     session: MinimaxAcpSession,
     text: string,
     attachments: readonly Record<string, unknown>[] = [],
+    goalMeta?: GoalPromptMeta,
   ): Promise<void> {
     try {
-      await deliver(session, text, attachments.length === 0 ? undefined : attachments, "resume");
+      await deliver(session, text, attachments.length === 0 ? undefined : attachments, "resume", goalMeta);
     } catch (error) {
       if (!(error instanceof InputPossiblySent)) throw error;
+    }
+  }
+
+  /** On a cold resume, ask for the session's goal so a paused/restarted goal is surfaced with an event. */
+  async function queryGoalAfterResume(session: MinimaxAcpSession): Promise<void> {
+    if (session.goalCapabilities === undefined || !session.advertisedMethods.has(GOAL_GET)) return;
+    try {
+      const result = await request(
+        session,
+        GOAL_GET,
+        goalGetParams({ sessionId: session.nativeId }),
+        GOAL_GET,
+      );
+      const parsed = GoalGetResultSchema.safeParse(result);
+      if (!parsed.success) return;
+      const at = Date.now();
+      if (parsed.data.goal === null) applyGoalClear(session, undefined, at, { emit: true });
+      else applyGoalSnapshot(session, parsed.data.goal, at);
+    } catch (error) {
+      session.emit({
+        kind: "activity",
+        at: Date.now(),
+        detail: `the goal could not be read after resume: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
@@ -1960,11 +2339,32 @@ export function createMinimaxAcpControl(
           });
         }
         if (resumeOptions?.reverse !== undefined) session.reverse = resumeOptions.reverse;
-        if (text.length === 0 && attachments.length === 0) return;
+        const goalMeta = prepareGoalPrompt(session, resumeOptions?.goal, "resume");
+        if (text.length === 0 && attachments.length === 0) {
+          if (resumeOptions?.goal !== undefined) {
+            const objective = resumeOptions.goal.objective;
+            if (objective === undefined) {
+              throw new Unsupported(
+                harnessId,
+                "control",
+                "goal",
+                "a goal on a resume without a prompt needs an objective",
+              );
+            }
+            await goalCreate(id, { ...resumeOptions.goal, objective });
+          }
+          return;
+        }
         if (session.held !== undefined) throw unavailable("resume", session.held);
+        if (
+          goalMeta !== undefined &&
+          (await oneShotGoalAlreadyExists(session, goalMeta, goalPromptKey(text, attachments), "resume"))
+        ) {
+          return;
+        }
         // The prompt is delivered like a send: a resume returns once the agent has taken it, never
         // once its turn has ended, so a reverse request of that turn is answered while it still runs.
-        await deliverResume(session, text, attachments);
+        await deliverResume(session, text, attachments, goalMeta);
         return;
       }
       const inflight = resuming.get(id.native);
@@ -2026,6 +2426,7 @@ export function createMinimaxAcpControl(
         tools,
         requireIdle,
       );
+      await queryGoalAfterResume(fresh);
       await dialect.afterHandshake?.(
         harnessId,
         "resume",
@@ -2041,17 +2442,36 @@ export function createMinimaxAcpControl(
       rememberedCwd.set(nativeId, cwd);
       dialect.rememberStart?.(nativeId, fresh);
       sessions.set(nativeId, fresh);
+      const goalMeta = prepareGoalPrompt(fresh, resumeOptions?.goal, "resume");
       // The prompt of a cold resume is delivered like a send, never waited for: its turn is
       // reported through the signs of life, and a reverse request it raises is answered by the
       // caller the resume returned to.
-      if (text.length > 0 || attachments.length > 0) await deliverResume(fresh, text, attachments);
+      if (text.length > 0 || attachments.length > 0) {
+        if (
+          goalMeta === undefined ||
+          !(await oneShotGoalAlreadyExists(fresh, goalMeta, goalPromptKey(text, attachments), "resume"))
+        ) {
+          await deliverResume(fresh, text, attachments, goalMeta);
+        }
+      } else if (resumeOptions?.goal !== undefined) {
+        const objective = resumeOptions.goal.objective;
+        if (objective === undefined) {
+          throw new Unsupported(
+            harnessId,
+            "control",
+            "goal",
+            "a goal on a resume without a prompt needs an objective",
+          );
+        }
+        await goalCreate(id, { ...resumeOptions.goal, objective });
+      }
     } catch (error) {
       await stopSession(fresh, !requireIdle);
       throw refusal("resume", error);
     }
   }
 
-  async function attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt">): Promise<void> {
+  async function attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt" | "goal">): Promise<void> {
     if (disposed || sessions.has(id.native) || resuming.has(id.native)) {
       throw unavailable("resume", "the session already has a process or a launch");
     }
@@ -2158,6 +2578,86 @@ export function createMinimaxAcpControl(
     transcript: delegationTranscript,
   };
 
+  async function goalGet(id: SessionId): Promise<GoalGetResult> {
+    const session = sessionOf(id, "goal.get");
+    goalGate(session, GOAL_GET);
+    const params = goalGetParams({ sessionId: session.nativeId });
+    const result = await request(session, GOAL_GET, params, GOAL_GET).catch((error: unknown) => {
+      throw refusal("goal.get", error);
+    });
+    const parsed = GoalGetResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("goal.get", `${GOAL_GET} answered a shape this side cannot read`);
+    }
+    const at = Date.now();
+    if (parsed.data.goal === null) applyGoalClear(session, undefined, at);
+    else applyGoalSnapshot(session, parsed.data.goal, at);
+    return parsed.data;
+  }
+
+  async function goalCreate(id: SessionId, options: GoalCreateOptions): Promise<GoalResult> {
+    const session = sessionOf(id, "goal.create");
+    const caps = goalGate(session, GOAL_CREATE);
+    const validated = GoalCreateOptionsSchema.parse(options);
+    gateGoalFields(caps, validated);
+    const payload: GoalCreateOptions = { ...validated };
+    if (!caps.deferKickoff) delete payload.deferKickoff;
+    const params = goalCreateParams({ sessionId: session.nativeId, ...payload });
+    const result = await request(session, GOAL_CREATE, params, GOAL_CREATE).catch((error: unknown) => {
+      throw refusal("goal.create", error);
+    });
+    const parsed = GoalResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("goal.create", `${GOAL_CREATE} answered a shape this side cannot read`);
+    }
+    applyGoalSnapshot(session, parsed.data.goal, Date.now());
+    return parsed.data;
+  }
+
+  async function goalPatch(id: SessionId, options: GoalPatchOptions): Promise<GoalResult> {
+    const session = sessionOf(id, "goal.patch");
+    const caps = goalGate(session, GOAL_PATCH);
+    const validated = GoalPatchOptionsSchema.parse(options);
+    gateGoalFields(caps, validated);
+    const params = goalPatchParams({ sessionId: session.nativeId, ...validated });
+    const result = await request(session, GOAL_PATCH, params, GOAL_PATCH).catch((error: unknown) => {
+      throw refusal("goal.patch", error);
+    });
+    const parsed = GoalResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("goal.patch", `${GOAL_PATCH} answered a shape this side cannot read`);
+    }
+    applyGoalSnapshot(session, parsed.data.goal, Date.now());
+    return parsed.data;
+  }
+
+  async function goalClear(id: SessionId): Promise<GoalClearResult> {
+    const session = sessionOf(id, "goal.clear");
+    goalGate(session, GOAL_CLEAR);
+    const params = goalClearParams({ sessionId: session.nativeId });
+    const result = await request(session, GOAL_CLEAR, params, GOAL_CLEAR).catch((error: unknown) => {
+      throw refusal("goal.clear", error);
+    });
+    const parsed = GoalClearResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("goal.clear", `${GOAL_CLEAR} answered a shape this side cannot read`);
+    }
+    if (parsed.data.cleared) applyGoalClear(session, undefined, Date.now());
+    return parsed.data;
+  }
+
+  const goalControl: GoalControl = {
+    get: goalGet,
+    create: goalCreate,
+    patch: goalPatch,
+    clear: goalClear,
+    capabilities: (id: SessionId): GoalCapabilities | undefined => {
+      const session = sessions.get(id.native);
+      if (session === undefined || session.ended || session.stopping) return undefined;
+      return session.goalCapabilities;
+    },
+  };
+
   async function stopSession(session: MinimaxAcpSession, cancelTurn = true): Promise<void> {
     owned.delete(session);
     forget(session);
@@ -2176,6 +2676,7 @@ export function createMinimaxAcpControl(
   const control: McodeSessionControl = {
     contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
     delegation,
+    goal: goalControl,
 
     async start(startOptions: StartOptions): Promise<StartedSession> {
       if (disposed) throw unavailable("start", "the control side is closed");
@@ -2192,6 +2693,7 @@ export function createMinimaxAcpControl(
       session.reverse = startOptions.reverse;
       let nativeId: string;
       let appliedEffort: string | undefined;
+      let goalMeta: GoalPromptMeta | undefined;
       try {
         const handshaken = await handshake(
           session,
@@ -2214,6 +2716,7 @@ export function createMinimaxAcpControl(
           false,
           dialectHelpers,
         );
+        goalMeta = prepareGoalPrompt(session, startOptions.goal, "start");
       } catch (error) {
         await stopSession(session);
         throw refusal("start", error);
@@ -2235,9 +2738,29 @@ export function createMinimaxAcpControl(
         throw error;
       }
       const text = promptText(startOptions.prompt);
-      if (text.length === 0 && attachments.length === 0) return { session: id, mode };
+      if (text.length === 0 && attachments.length === 0) {
+        if (startOptions.goal !== undefined) {
+          const objective = startOptions.goal.objective;
+          if (objective === undefined) {
+            await stopSession(session);
+            throw new Unsupported(
+              harnessId,
+              "control",
+              "goal",
+              "a goal on a start without a prompt needs an objective",
+            );
+          }
+          try {
+            await goalCreate(id, { ...startOptions.goal, objective });
+          } catch (error) {
+            await stopSession(session);
+            throw refusal("start", error);
+          }
+        }
+        return { session: id, mode };
+      }
       try {
-        return { session: id, first: await deliver(session, text, attachments), mode };
+        return { session: id, first: await deliver(session, text, attachments, "send", goalMeta), mode };
       } catch (error) {
         await stopSession(session);
         throw error instanceof InputNotSent
@@ -2256,7 +2779,20 @@ export function createMinimaxAcpControl(
       }
       if (session.held !== undefined) throw new InputNotSent(harnessId, "send", session.held);
       const at = Date.now();
-      if (sendOptions?.into === "turn" && attachments.length === 0 && session.running && session.steerable) {
+      const goalMeta = prepareGoalPrompt(session, sendOptions?.goal, "send");
+      if (
+        goalMeta !== undefined &&
+        (await oneShotGoalAlreadyExists(session, goalMeta, goalPromptKey(message, attachments), "send"))
+      ) {
+        return { status: "handled", at };
+      }
+      if (
+        sendOptions?.into === "turn" &&
+        attachments.length === 0 &&
+        goalMeta === undefined &&
+        session.running &&
+        session.steerable
+      ) {
         const turn = session.current;
         try {
           await request(session, "mcode/session/steer", { sessionId: session.nativeId, text: message }, "the steer");
@@ -2273,7 +2809,7 @@ export function createMinimaxAcpControl(
           }
         }
       }
-      return await deliver(session, message, attachments);
+      return await deliver(session, message, attachments, "send", goalMeta);
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -2327,7 +2863,7 @@ export function createMinimaxAcpControl(
     async state(id: SessionId): Promise<SessionState> {
       const session = sessions.get(id.native);
       if (session === undefined || session.ended || session.stopping) return "unknown";
-      return session.running ? "running" : "idle";
+      return session.running || session.hasActiveGoal() ? "running" : "idle";
     },
 
     delegationGet,
@@ -2422,7 +2958,8 @@ export function createMinimaxAcpControl(
 // Upstream published mcode dialect
 // ---------------------------------------------------------------------------
 
-const UPSTREAM_DIALECT: MinimaxAcpDialect = {
+/** The upstream dialect; internal to the package so fixture tests can keep MCP cleanup off when no servers exist. */
+export const UPSTREAM_DIALECT: MinimaxAcpDialect = {
   protocol: MCODE_ACP_PROTOCOL,
   defaultBinary: DEFAULT_BINARY,
   harnessLabel: "mcode",

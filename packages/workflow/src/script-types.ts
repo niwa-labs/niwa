@@ -55,6 +55,79 @@ interface NiwaTurn<T> {
   wait(options?: NiwaCallOptions & { timeout?: NiwaDuration }): Promise<T>;
 }
 interface NiwaRetryEffect { readonly name: "retry"; readonly maxAttempts: number }
+type NiwaGoalStatus = "active" | "paused" | "blocked" | "complete" | "budget_limited" | "usage_limited";
+interface NiwaGoalStatusReason { readonly status: NiwaGoalStatus; readonly reason: string }
+type NiwaGoalVerificationMode = "none" | "evaluator" | "subagent";
+interface NiwaGoalCommandCheck {
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly passed: boolean;
+  readonly outputExcerpt?: string;
+  readonly fullOutputRef?: string;
+  readonly totalBytes?: number;
+  readonly totalChars?: number;
+  readonly readHint?: string;
+  readonly readFull?: string;
+}
+interface NiwaGoalLastVerification {
+  readonly backend: "command" | "evaluator" | "subagent";
+  readonly verdict: "met" | "not_met" | "impossible" | "inconclusive";
+  readonly reason: string;
+  readonly missing: string[];
+  readonly notMetStreak: number;
+  readonly at: number;
+  readonly commandCheck?: NiwaGoalCommandCheck;
+}
+interface NiwaGoalExecutionWait {
+  readonly reason: "questionnaire" | "permission" | "plan" | "required_background" | "automation_owner_conflict" | "dependency_unavailable" | "verification" | "unknown";
+  readonly sinceMs: number;
+}
+interface NiwaGoal {
+  readonly goalId: string;
+  readonly sessionId: string;
+  readonly objective: string;
+  readonly status: NiwaGoalStatus;
+  readonly statusReason: NiwaGoalStatusReason | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly tokensUsed: number;
+  readonly turnsUsed: number;
+  readonly timeUsedSeconds: number;
+  readonly tokenBudget: number | null;
+  readonly turnBudget: number | null;
+  readonly timeBudgetSeconds: number | null;
+  readonly verifyCommand: string | null;
+  readonly verifyTimeoutSeconds: number | null;
+  readonly verificationMode: NiwaGoalVerificationMode | null;
+  readonly lastVerification?: NiwaGoalLastVerification;
+  readonly hasKickoffAttachments: boolean;
+  readonly executionWait: NiwaGoalExecutionWait | null;
+}
+interface NiwaGoalPrompt {
+  objective?: string;
+  tokenBudget?: number | null;
+  turnBudget?: number | null;
+  timeBudgetSeconds?: number | null;
+  verifyCommand?: string | null;
+  verifyTimeoutSeconds?: number | null;
+  verificationMode?: NiwaGoalVerificationMode | null;
+}
+interface NiwaGoalCreateOptions extends NiwaGoalPrompt {
+  objective: string;
+  deferKickoff?: boolean;
+}
+interface NiwaGoalPatchOptions {
+  status?: NiwaGoalStatus;
+  objective?: string;
+  tokenBudget?: number | null;
+  turnBudget?: number | null;
+  timeBudgetSeconds?: number | null;
+  verifyCommand?: string | null;
+  verifyTimeoutSeconds?: number | null;
+  verificationMode?: NiwaGoalVerificationMode | null;
+}
 interface NiwaSession {
   readonly id: string;
   readonly ref: string;
@@ -64,14 +137,20 @@ interface NiwaSession {
   ask(prompt: NiwaPrompt, options?: { key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<{ answer: string }>;
   turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<import("zod").z.output<S>>;
   turn(prompt: NiwaPrompt, options?: { key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
-  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: undefined }): Promise<NiwaTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
-  startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: undefined }): Promise<NiwaTurn<string>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema?: undefined }): Promise<NiwaTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema?: undefined }): Promise<NiwaTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; goal?: NiwaGoalPrompt; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
   interrupt(options?: NiwaCallOptions): Promise<{ interrupted: boolean }>;
   compact(options?: NiwaCallOptions & { customInstructions?: string }): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
+  readonly goal: {
+    get(options?: NiwaCallOptions): Promise<{ goal: NiwaGoal | null }>;
+    create(input: NiwaGoalCreateOptions, options?: NiwaCallOptions): Promise<{ goal: NiwaGoal }>;
+    patch(input: NiwaGoalPatchOptions, options?: NiwaCallOptions): Promise<{ goal: NiwaGoal }>;
+    clear(options?: NiwaCallOptions): Promise<{ cleared: boolean }>;
+  };
   end(options?: NiwaCallOptions): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -108,7 +187,7 @@ type NiwaBoxItem = string | { read: string } | { write: string } | { net: string
 /** What ask({ box }) takes: items added to the host's default (allow), or put instead of it (only). Beyond the default takes the run's box.* rules. */
 type NiwaSessionBox = false | { allow: NiwaBoxItem[] } | { only: NiwaBoxItem[] };
 type NiwaAskSessionOptions = NiwaSessionOptions & { effects?: never };
-declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "compact" | "end" | typeof Symbol.asyncDispose> & PromiseLike<NiwaSession>;
+declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "compact" | "goal" | "end" | typeof Symbol.asyncDispose> & PromiseLike<NiwaSession>;
 declare const sessions: {
   open(options: NiwaSessionOptions): Promise<NiwaSession>;
 };
@@ -269,7 +348,7 @@ function blocksTyping(names: readonly OptionsBlock[], own: OptionsBlock | undefi
  */
 function agentTyping(description: readonly ActionDescription[], callable: ReadonlySet<string>, blocks: ReadonlyMap<string, HarnessBlock>): string {
   const names = blockNames(blocks);
-  const common = `{ key?: string; label?: string; visible?: NiwaVisibleRule[]; profile?: string; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
+  const common = `{ key?: string; label?: string; visible?: NiwaVisibleRule[]; profile?: string; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[]; goal?: NiwaGoalPrompt }`;
   const hosted = description.filter((action) => harnessOfAction(action.name) !== undefined);
   const served = hosted.filter((action) => callable.has(action.name));
   const variants =

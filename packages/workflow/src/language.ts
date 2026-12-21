@@ -18,11 +18,12 @@ import { WorktreeOption } from "@niwa-labs/git/records";
 import type { WorktreeOptionGiven } from "@niwa-labs/git/records";
 import { PromptSchema, SessionModeSchema, ToolsModeSchema, withBlocks } from "@niwa-labs/harness";
 import type { SessionMode, ToolsMode } from "@niwa-labs/harness";
+import { GoalPromptSchema } from "@niwa-labs/harness/options";
 import { SessionBoxSchema } from "@niwa-labs/sandbox";
 import type { SessionBoxInput } from "@niwa-labs/sandbox";
 
 import { TurnEffectsSchema } from "@niwa-labs/sessions/records";
-import type { Duration, ScriptRetryEffect } from "@niwa-labs/script";
+import type { Duration, ScriptGoalPrompt, ScriptRetryEffect } from "@niwa-labs/script";
 
 import { ScopeClosing, ScopeOutcome } from "./contracts.ts";
 export { ScopeClosing, ScopeOutcome, WorkflowPhase, WorkflowPhases } from "./contracts.ts";
@@ -71,6 +72,8 @@ export interface AgentOptions {
   effects?: readonly ScriptRetryEffect[];
   /** How long a turn of the session may go with no progress before it counts as stuck. */
   stuckAfter?: Duration;
+  /** Operator-owned Session Goal attached to the session start. */
+  goal?: ScriptGoalPrompt;
   /** The session's box access, or a request for a plain session. */
   box?: SessionBoxInput;
   /**
@@ -111,6 +114,9 @@ export function durationMs(value: Duration): number {
   return Math.round(Number(amount) * (UNITS[unit] ?? 1));
 }
 
+/** A Session Goal request attached to a session start or turn: the canonical harness schema, never restated. */
+export const GoalPromptInputSchema = GoalPromptSchema;
+
 /** The fields of an `ask()` request: every other key of it is an options block. */
 export const AgentRequestFields = z.object({
   prompt: z.union([z.string(), PromptSchema]).optional(),
@@ -129,6 +135,8 @@ export const AgentRequestFields = z.object({
   effects: TurnEffectsSchema.optional(),
   /** How long, in milliseconds, a turn may go with no progress before the session counts as stuck. */
   stuckAfter: z.number().int().positive().optional(),
+  /** Operator-owned Session Goal attached to the session start. */
+  goal: GoalPromptInputSchema.optional(),
   /** The session's box access, or a request for a plain session. */
   box: SessionBoxSchema.optional(),
 });

@@ -177,7 +177,7 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
   ): Promise<void> {
     if (session.recoveringNativeTurn) return;
     session.recoveringNativeTurn = true;
-    const deadline = Date.now() + helpers.turnTimeoutMs + helpers.cancelGraceMs;
+    let deadline = Date.now() + helpers.turnTimeoutMs + helpers.cancelGraceMs;
     const current = () => !session.ended && !session.stopping && session.running && session.current === turn;
     while (current()) {
       let result: ReturnType<typeof NativeTurnResult.parse> | undefined;
@@ -229,6 +229,9 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         );
         return;
       }
+      if (session.hasActiveGoal()) {
+        deadline = Date.now() + helpers.turnTimeoutMs + helpers.cancelGraceMs;
+      }
       if (Date.now() >= deadline) {
         const reason = "Ncode did not confirm the result of the original turn";
         session.failTurn(new Error(reason), reason, "unknown", reason);
@@ -244,7 +247,7 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
     helpers: MinimaxDialectHelpers,
     cancelledAt?: number,
   ): Promise<void> {
-    const deadline = Date.now() + helpers.turnTimeoutMs;
+    let deadline = Date.now() + helpers.turnTimeoutMs;
     let cancelled = cancelledAt;
     let dropped = false;
     const mine = (): boolean => !session.ended && !session.stopping && session.running && session.current === turn;
@@ -278,6 +281,7 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         }
         return;
       }
+      if (session.hasActiveGoal()) deadline = Date.now() + helpers.turnTimeoutMs;
       if (cancelled === undefined && Date.now() >= deadline) {
         cancelled = Date.now();
         session.notify("session/cancel", { sessionId: session.nativeId });

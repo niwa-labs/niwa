@@ -9,6 +9,7 @@
 import { Address } from "@niwa-labs/core";
 import type { ContextMode, McpServerStatus, UsageTotals } from "@niwa-labs/harness";
 
+import type { Goal } from "./contracts.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import type { LifeState } from "./life.ts";
 import type { BelongingSource } from "./records.ts";
@@ -39,6 +40,8 @@ export interface SessionEntry {
   readonly usage?: UsageTotals;
   /** Latest known status of each MCP server reported inside this session. */
   readonly mcpServers?: McpServerStatus[];
+  /** The session's goal as last persisted: the goal, or null when it was cleared; absent when it never had one. */
+  readonly goal?: Goal | null;
   readonly state: LifeState;
 }
 
@@ -98,6 +101,7 @@ export class SessionCatalog {
       lastActivityAt: known.lastActivityAt ?? entry.lastActivityAt,
       ...(known.usage ?? entry.usage ? { usage: known.usage ?? entry.usage } : {}),
       ...(known.mcpServers ?? entry.mcpServers ? { mcpServers: known.mcpServers ?? entry.mcpServers } : {}),
+      ...(known.goal !== undefined || entry.goal !== undefined ? { goal: known.goal !== undefined ? known.goal : entry.goal } : {}),
       state: known.state === "unknown" ? entry.state : known.state,
     });
   }

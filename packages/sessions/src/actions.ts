@@ -59,6 +59,17 @@ import {
   RetryStateSchema,
   SESSION_LIST_DEFAULT,
   SESSION_LIST_MAX,
+  GoalCommandCheckSchema,
+  GoalCreateSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchSchema,
+  GoalRequestSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
   SessionEntrySchema,
   SessionMessageSchema,
   SessionMessageSendInputSchema,
@@ -83,6 +94,10 @@ import {
   sessionCompact,
   sessionEnd,
   sessionGet,
+  sessionGoalClear,
+  sessionGoalCreate,
+  sessionGoalGet,
+  sessionGoalPatch,
   sessionHandoff,
   sessionInterrupt,
   sessionList,
@@ -139,6 +154,17 @@ export {
   RetryStateSchema,
   SESSION_LIST_DEFAULT,
   SESSION_LIST_MAX,
+  GoalCommandCheckSchema,
+  GoalCreateSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchSchema,
+  GoalRequestSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
   SessionEntrySchema,
   SessionMessageSchema,
   SessionMessageSendInputSchema,
@@ -161,6 +187,10 @@ export {
   sessionCompact,
   sessionEnd,
   sessionGet,
+  sessionGoalClear,
+  sessionGoalCreate,
+  sessionGoalGet,
+  sessionGoalPatch,
   sessionHandoff,
   sessionInterrupt,
   sessionList,
@@ -191,6 +221,7 @@ export {
 const MinimalHarnessCapabilitiesSchema = z.object({
   control: z
     .object({
+      goal: z.boolean().optional(),
       tools: z
         .object({
           niwaOnly: z.boolean().optional(),
@@ -300,6 +331,7 @@ const OverviewControlSchema = z.object({
   attachments: z.array(z.enum(["image", "file"])).optional(),
   delegation: z.literal(true).optional(),
   compact: z.literal(true).optional(),
+  goal: z.literal(true).optional(),
 });
 
 const OverviewHarnessSchema = z.object({
@@ -350,6 +382,7 @@ const SessionStartFields = z.object({
   operation: z.string().min(1).max(200).optional().describe("Idempotency key for safe retries"),
   schema: JsonSchemaValue.optional().describe("JSON Schema validating the first turn's answer"),
   stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking turn stuck"),
+  goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the first prompt runs inside (objective inferred from the prompt)"),
   mcpTurnFence: z.literal(true).optional().describe("Enable per-turn MCP authorization for an idle managed Pi session"),
   persistent: z
     .boolean()
@@ -410,6 +443,7 @@ export const sessionReopen = actionRef("session.reopen", {
   input: z.object({
     session: SessionRefInput,
     prompt: z.string().optional(),
+    goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the reopened session's prompt runs inside"),
     visible: VisibleActionsInputSchema.optional(),
     waitMs: TurnTimeout,
   }),
@@ -422,6 +456,7 @@ export const sessionResume = actionRef("session.resume", {
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.optional().describe("Optional follow-up prompt (returns handle for session.turn-wait)"),
+    goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal a follow-up prompt runs inside"),
     effort: z.string().min(1).optional().describe("Reasoning effort override"),
     context: ContextModeSchema.optional().describe("Context mode on cold launch (\"isolated\", \"project\", \"owner\")"),
     visible: VisibleActionsInputSchema.optional().describe("Narrowed MCP actions and disabled harness tools"),
@@ -540,6 +575,7 @@ const TurnSendInput = z.object({
   effects: TurnEffectsSchema.optional().describe("Retry/turn effects for this turn"),
   session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
   message: z.string().describe("Message text to send"),
+  goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the prompt runs inside"),
   attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Image or file attachments"),
   into: z.literal("turn").optional().describe("Pass \"turn\" to steer into an active turn"),
   operation: TurnOperation.max(200).optional().describe("Idempotency key for safe retries"),
@@ -552,6 +588,7 @@ export const sessionSend = actionRef("session.send", {
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     message: z.string().describe("Message text to deliver or queue"),
+    goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the prompt runs inside"),
     attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Image or file attachments"),
     into: z.literal("turn").optional().describe("Pass \"turn\" to steer into an active turn"),
     operation: TurnOperation.max(200).optional().describe("Idempotency key preventing duplicate sends on retry"),
@@ -593,6 +630,7 @@ export const sessionTurn = actionRef("session.turn", {
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.describe("Prompt text or structured { sections }"),
+    goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the prompt runs inside"),
     into: z.literal("turn").optional().describe("Pass \"turn\" to steer into an active turn"),
     schema: JsonSchemaValue.optional().describe("JSON Schema validating the turn's answer"),
     attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Image or file attachments"),

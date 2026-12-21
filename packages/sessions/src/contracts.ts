@@ -7,6 +7,36 @@ import { z } from "zod";
 
 import { Address, FieldChunkSchema, JsonSchemaValue, actionRef, idSchema } from "@niwa-labs/core";
 import type { Id } from "@niwa-labs/core";
+import {
+  GoalCapabilitiesSchema,
+  GoalCommandCheckSchema,
+  GoalCreateOptionsSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchOptionsSchema,
+  GoalPromptSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
+  GoalVerificationSchema,
+} from "@niwa-labs/harness/options";
+import type {
+  Goal,
+  GoalCapabilities,
+  GoalCommandCheck,
+  GoalCreateOptions,
+  GoalExecutionWait,
+  GoalExecutionWaitReason,
+  GoalLastVerification,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalStatus,
+  GoalStatusReason,
+  GoalVerification,
+  GoalVerificationMode,
+} from "@niwa-labs/harness/options";
 
 /** The id niwa gives a session it started: `s-3fa9c2`. */
 export const NiwaSessionIdSchema = idSchema("session");
@@ -271,6 +301,8 @@ export const SessionEntrySchema = z.object({
   usage: UsageTotalsSchema.optional(),
   /** Latest known connection status of MCP servers reported inside this session. */
   mcpServers: z.array(McpServerStatusSchema).optional(),
+  /** The session's goal projection (null when cleared), when it ever had a goal. */
+  goal: GoalSchema.nullable().optional(),
   /** What niwa knows about its state right now. */
   state: SessionStateSchema,
 });
@@ -869,6 +901,90 @@ export const sessionCompact = actionRef("session.compact", {
     tokensBefore: z.number().int().nonnegative().optional(),
     tokensAfter: z.number().int().nonnegative().optional(),
   }),
+});
+
+// ---------------------------------------------------------------------------
+// Session goals (optional harness capability; the vocabulary lives in the harness)
+// ---------------------------------------------------------------------------
+
+export {
+  GoalCapabilitiesSchema,
+  GoalCommandCheckSchema,
+  GoalCreateOptionsSchema,
+  GoalExecutionWaitReasonSchema,
+  GoalExecutionWaitSchema,
+  GoalLastVerificationSchema,
+  GoalPatchOptionsSchema,
+  GoalPromptSchema,
+  GoalSchema,
+  GoalStatusReasonSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
+  GoalVerificationSchema,
+};
+export type {
+  Goal,
+  GoalCapabilities,
+  GoalCommandCheck,
+  GoalCreateOptions,
+  GoalExecutionWait,
+  GoalExecutionWaitReason,
+  GoalLastVerification,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalStatus,
+  GoalStatusReason,
+  GoalVerification,
+  GoalVerificationMode,
+};
+
+/** A goal creation request (`session.goal.create` and a start's `goal`). */
+export const GoalCreateSchema = GoalCreateOptionsSchema;
+export type GoalCreateInput = GoalCreateOptions;
+
+/** A goal change request (`session.goal.patch`): omitted fields stay as they are. */
+export const GoalPatchSchema = GoalPatchOptionsSchema;
+export type GoalPatchInput = GoalPatchOptions;
+
+/**
+ * A one-shot goal request sent with a prompt (`session.send`, `session.turn`, `session.resume`,
+ * `session.reopen`, and a start's `goal`): the prompt creates an active goal that runs inside it.
+ */
+export const GoalRequestSchema = GoalPromptSchema;
+export type GoalRequest = GoalPrompt;
+
+export const sessionGoalGet = actionRef("session.goal.get", {
+  description: "Read a session's goal from its harness and persisted projection, or null when it has none.",
+  input: z.object({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+  }),
+  output: z.object({ goal: GoalSchema.nullable() }),
+});
+
+export const sessionGoalCreate = actionRef("session.goal.create", {
+  description:
+    "Create a goal on a session (operator only). Caps and verification settings are operator-owned; managed worker sessions cannot call it.",
+  input: GoalCreateSchema.extend({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+  }),
+  output: z.object({ goal: GoalSchema }),
+});
+
+export const sessionGoalPatch = actionRef("session.goal.patch", {
+  description:
+    "Change a session goal's status, objective, caps or verification settings (operator only). Raising a cap on budget_limited rearms it; complete is terminal.",
+  input: GoalPatchSchema.extend({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+  }),
+  output: z.object({ goal: GoalSchema }),
+});
+
+export const sessionGoalClear = actionRef("session.goal.clear", {
+  description: "Clear a session's goal (operator only).",
+  input: z.object({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+  }),
+  output: z.object({ cleared: z.boolean() }),
 });
 
 export const sessionEnd = actionRef("session.end", {

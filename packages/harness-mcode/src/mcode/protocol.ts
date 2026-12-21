@@ -12,8 +12,32 @@
 import { z } from "zod";
 
 import { Acp13 as Acp } from "@niwa-labs/acp";
-import { ProtocolNameSchema, modelName } from "@niwa-labs/harness";
-import type { ModelName, TurnUsage } from "@niwa-labs/harness";
+import {
+  GoalCapabilitiesSchema,
+  GoalClearResultSchema,
+  GoalCreateOptionsSchema,
+  GoalGetResultSchema,
+  GoalPatchOptionsSchema,
+  GoalPromptSchema,
+  GoalResultSchema,
+  GoalSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
+  ProtocolNameSchema,
+  modelName,
+} from "@niwa-labs/harness";
+import type {
+  Goal,
+  GoalCapabilities,
+  GoalClearResult,
+  GoalCreateOptions,
+  GoalGetResult,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalResult,
+  ModelName,
+  TurnUsage,
+} from "@niwa-labs/harness";
 
 export { Acp };
 
@@ -336,6 +360,173 @@ export const DelegationTranscriptResult = z.object({
   nextCursor: z.string().min(1).optional(),
 });
 export type DelegationTranscriptResult = z.output<typeof DelegationTranscriptResult>;
+
+// ---------------------------------------------------------------------------
+// Session Goals (Ncode extended ACP goal contract)
+// ---------------------------------------------------------------------------
+
+/** Goal method names advertised in the `minimax-code/extensions` initialize metadata. */
+export const GOAL_GET = "mcode/session/goal/get";
+export const GOAL_CREATE = "mcode/session/goal/create";
+export const GOAL_PATCH = "mcode/session/goal/patch";
+export const GOAL_CLEAR = "mcode/session/goal/clear";
+
+/** The `_meta` key of the goal capabilities advertised in the `initialize` reply. */
+export const GOAL_CAPABILITIES_META = "minimax-code/goalCapabilities";
+
+/** The `_meta` key of the one-shot goal carried by `session/prompt` (and its Ncode alias). */
+export const GOAL_PROMPT_META = "minimax-code/goal";
+export const GOAL_PROMPT_META_ALIAS = "ncode/goal";
+
+export {
+  GoalCapabilitiesSchema,
+  GoalClearResultSchema,
+  GoalCreateOptionsSchema,
+  GoalGetResultSchema,
+  GoalPatchOptionsSchema,
+  GoalPromptSchema,
+  GoalResultSchema,
+  GoalSchema,
+  GoalStatusSchema,
+  GoalVerificationModeSchema,
+};
+export type {
+  Goal,
+  GoalCapabilities,
+  GoalClearResult,
+  GoalCreateOptions,
+  GoalGetResult,
+  GoalPatchOptions,
+  GoalPrompt,
+  GoalResult,
+};
+
+/** Parse the goal capabilities advertised under `_meta["minimax-code/goalCapabilities"]` (version 1 only). */
+export function goalCapabilitiesOf(initialized: Record<string, unknown>): GoalCapabilities | undefined {
+  const meta = initialized["_meta"];
+  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) return undefined;
+  const raw = (meta as Record<string, unknown>)[GOAL_CAPABILITIES_META];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  // Fail closed: a missing or non-1 capability version is not negotiable, despite schema defaults.
+  if ((raw as Record<string, unknown>)["version"] !== 1) return undefined;
+  const parsed = GoalCapabilitiesSchema.safeParse(raw);
+  return parsed.success && parsed.data.version === 1 ? parsed.data : undefined;
+}
+
+/** Parse one canonical goal snapshot; malformed payloads read as none rather than throwing. */
+export function parseGoalSnapshot(raw: unknown): Goal | undefined {
+  const parsed = GoalSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+const GoalBudgetParam = z.number().int().positive().nullable().optional();
+const GoalVerifyCommandParam = z.string().min(1).nullable().optional();
+const GoalVerifyTimeoutParam = z.number().int().positive().nullable().optional();
+const GoalVerificationModeParam = GoalVerificationModeSchema.nullable().optional();
+
+/** Strict params for `mcode/session/goal/get`. */
+export const GoalGetParams = z
+  .object({
+    sessionId: z.string().min(1),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type GoalGetParams = z.output<typeof GoalGetParams>;
+
+/** Strict params for `mcode/session/goal/create`. */
+export const GoalCreateParams = z
+  .object({
+    sessionId: z.string().min(1),
+    objective: z.string().min(1),
+    tokenBudget: GoalBudgetParam,
+    turnBudget: GoalBudgetParam,
+    timeBudgetSeconds: GoalBudgetParam,
+    verifyCommand: GoalVerifyCommandParam,
+    verifyTimeoutSeconds: GoalVerifyTimeoutParam,
+    verificationMode: GoalVerificationModeParam,
+    deferKickoff: z.boolean().optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type GoalCreateParams = z.output<typeof GoalCreateParams>;
+
+/** Strict params for `mcode/session/goal/patch` (null clears an optional setting or cap). */
+export const GoalPatchParams = z
+  .object({
+    sessionId: z.string().min(1),
+    status: GoalStatusSchema.optional(),
+    objective: z.string().min(1).optional(),
+    tokenBudget: GoalBudgetParam,
+    turnBudget: GoalBudgetParam,
+    timeBudgetSeconds: GoalBudgetParam,
+    verifyCommand: GoalVerifyCommandParam,
+    verifyTimeoutSeconds: GoalVerifyTimeoutParam,
+    verificationMode: GoalVerificationModeParam,
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type GoalPatchParams = z.output<typeof GoalPatchParams>;
+
+/** Strict params for `mcode/session/goal/clear`. */
+export const GoalClearParams = z
+  .object({
+    sessionId: z.string().min(1),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type GoalClearParams = z.output<typeof GoalClearParams>;
+
+/** Build a strictly allowlisted payload for `mcode/session/goal/get`. */
+export function goalGetParams(input: { readonly sessionId: string; readonly _meta?: Record<string, unknown> }): GoalGetParams {
+  return GoalGetParams.parse({
+    sessionId: input.sessionId,
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/goal/create`. */
+export function goalCreateParams(
+  input: { readonly sessionId: string; readonly _meta?: Record<string, unknown> } & GoalCreateOptions,
+): GoalCreateParams {
+  return GoalCreateParams.parse({
+    sessionId: input.sessionId,
+    objective: input.objective,
+    ...(input.tokenBudget === undefined ? {} : { tokenBudget: input.tokenBudget }),
+    ...(input.turnBudget === undefined ? {} : { turnBudget: input.turnBudget }),
+    ...(input.timeBudgetSeconds === undefined ? {} : { timeBudgetSeconds: input.timeBudgetSeconds }),
+    ...(input.verifyCommand === undefined ? {} : { verifyCommand: input.verifyCommand }),
+    ...(input.verifyTimeoutSeconds === undefined ? {} : { verifyTimeoutSeconds: input.verifyTimeoutSeconds }),
+    ...(input.verificationMode === undefined ? {} : { verificationMode: input.verificationMode }),
+    ...(input.deferKickoff === undefined ? {} : { deferKickoff: input.deferKickoff }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/goal/patch`. */
+export function goalPatchParams(
+  input: { readonly sessionId: string; readonly _meta?: Record<string, unknown> } & GoalPatchOptions,
+): GoalPatchParams {
+  return GoalPatchParams.parse({
+    sessionId: input.sessionId,
+    ...(input.status === undefined ? {} : { status: input.status }),
+    ...(input.objective === undefined ? {} : { objective: input.objective }),
+    ...(input.tokenBudget === undefined ? {} : { tokenBudget: input.tokenBudget }),
+    ...(input.turnBudget === undefined ? {} : { turnBudget: input.turnBudget }),
+    ...(input.timeBudgetSeconds === undefined ? {} : { timeBudgetSeconds: input.timeBudgetSeconds }),
+    ...(input.verifyCommand === undefined ? {} : { verifyCommand: input.verifyCommand }),
+    ...(input.verifyTimeoutSeconds === undefined ? {} : { verifyTimeoutSeconds: input.verifyTimeoutSeconds }),
+    ...(input.verificationMode === undefined ? {} : { verificationMode: input.verificationMode }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/goal/clear`. */
+export function goalClearParams(input: { readonly sessionId: string; readonly _meta?: Record<string, unknown> }): GoalClearParams {
+  return GoalClearParams.parse({
+    sessionId: input.sessionId,
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Model discovery, canonical IDs, session/set_model, and thinkingEffort

@@ -26,7 +26,7 @@ import type { Question } from "@niwa-labs/core";
 import { WorktreeOption } from "@niwa-labs/git/records";
 import { blocksOf, promptFromText } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
-import type { CallOptions, Duration, ScriptPromptAttachment, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
+import type { CallOptions, Duration, ScriptGoal, ScriptGoalCreateOptions, ScriptGoalPatchOptions, ScriptGoalPrompt, ScriptPromptAttachment, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
 import { sessionTurnSend, sessionTurnWait, sessionTurnWaitMany } from "@niwa-labs/sessions/records";
 
 import { choiceQuestion, confirmQuestion, textQuestion } from "./ask.ts";
@@ -313,6 +313,7 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
         ...(worktree === undefined ? {} : { worktree }),
         ...(stuckAfter === undefined ? {} : { stuckAfter }),
         ...(opts.box === undefined ? {} : { box: opts.box }),
+        ...(opts.goal === undefined ? {} : { goal: opts.goal }),
         ...blocks,
         ...(schema === undefined ? {} : { schema }),
       },
@@ -346,6 +347,20 @@ function mergePromptAttachments(
   return [...(fromPrompt ?? []), ...(fromOpts ?? [])];
 }
 
+/** The Session Goal controls of a session handle: operator-only get/create/patch/clear actions. */
+function sessionGoalOf(id: string): ScriptSession["goal"] {
+  return {
+    get: (opts?: CallOptions) =>
+      callOf("session.goal.get", { session: id }, opts) as Promise<{ goal: ScriptGoal | null }>,
+    create: (input: ScriptGoalCreateOptions, opts?: CallOptions) =>
+      callOf("session.goal.create", { session: id, ...input }, opts) as Promise<{ goal: ScriptGoal }>,
+    patch: (input: ScriptGoalPatchOptions, opts?: CallOptions) =>
+      callOf("session.goal.patch", { session: id, ...input }, opts) as Promise<{ goal: ScriptGoal }>,
+    clear: (opts?: CallOptions) =>
+      callOf("session.goal.clear", { session: id }, opts) as Promise<{ cleared: boolean }>,
+  };
+}
+
 async function openSession(options: AgentOptions): Promise<ScriptSession> {
   if (!options || typeof options !== "object" || options.schema !== undefined) {
     throw new TypeError("session(options) takes launch options; pass the answer schema to its ask method");
@@ -376,7 +391,12 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     });
   const sendTurn = (
     prompt: SessionPrompt,
-    opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[] } = {},
+    opts: CallOptions & {
+      schema?: z.ZodType;
+      effects?: readonly ScriptRetryEffect[];
+      attachments?: readonly ScriptPromptAttachment[];
+      goal?: ScriptGoalPrompt;
+    } = {},
   ) =>
     order(async () => {
       const schema = opts.schema;
@@ -390,6 +410,7 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
             message,
             ...(attachments === undefined ? {} : { attachments }),
             ...(opts.effects === undefined ? {} : { effects: opts.effects }),
+            ...(opts.goal === undefined ? {} : { goal: opts.goal }),
             ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
           },
           opts,
@@ -445,6 +466,7 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
       },
       opts,
     ) as Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
+  const goal = sessionGoalOf(id);
   const openKey = optKey(options);
   return {
     id,
@@ -457,6 +479,7 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     startTurn: sendTurn as ScriptSession["startTurn"],
     interrupt: interruptTurn,
     compact: compactSession,
+    goal,
     end: endSession,
     async [Symbol.asyncDispose]() {
       if (ending !== undefined) {
@@ -515,6 +538,12 @@ globals.session = (options: AgentOptions) => {
     compact: async (opts?: CallOptions & { customInstructions?: string }) => {
       const session = await open();
       return session.compact(opts);
+    },
+    goal: {
+      get: async (opts?: CallOptions) => (await open()).goal.get(opts),
+      create: async (input: ScriptGoalCreateOptions, opts?: CallOptions) => (await open()).goal.create(input, opts),
+      patch: async (input: ScriptGoalPatchOptions, opts?: CallOptions) => (await open()).goal.patch(input, opts),
+      clear: async (opts?: CallOptions) => (await open()).goal.clear(opts),
     },
     end: endLazy,
     async [Symbol.asyncDispose]() {

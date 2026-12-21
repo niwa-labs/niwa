@@ -15,6 +15,7 @@ import { JsonValueSchema } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
 
 import { TurnFailureSchema } from "./failure.ts";
+import { GoalSchema } from "./goal.ts";
 import { HarnessIdSchema } from "./instance.ts";
 import { ChecklistItemSchema, ToolCategorySchema } from "./tools.ts";
 import type { ToolCategory } from "./tools.ts";
@@ -417,6 +418,18 @@ export const ModelEventSchema = z.object({
 });
 export type ModelEvent = z.output<typeof ModelEventSchema>;
 
+/**
+ * The session's goal changed: a new snapshot, or `goal: null` when the goal was cleared.
+ * `goalId` names the cleared goal when the harness said which one.
+ */
+export const GoalEventSchema = z.object({
+  kind: z.literal("goal"),
+  at: z.number().int().nonnegative(),
+  goal: GoalSchema.nullable(),
+  goalId: z.string().min(1).optional(),
+});
+export type GoalEvent = z.output<typeof GoalEventSchema>;
+
 /** A subagent spawned, updated, or finished inside the session. */
 export const SubagentEventSchema = z.object({
   kind: z.literal("subagent"),
@@ -464,6 +477,7 @@ export const SessionEventSchema = z.discriminatedUnion("kind", [
   ActivityEventSchema,
   AdvisorEventSchema,
   ModelEventSchema,
+  GoalEventSchema,
   SubagentEventSchema,
   McpStatusEventSchema,
 ]);

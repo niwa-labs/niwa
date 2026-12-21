@@ -19,6 +19,8 @@ import {
 import { Alert, Badge, Button, Card, Disclosure, Input, PageHeading, Textarea } from "@niwa-labs/ui-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import type { GoalPreset } from "./goal.ts";
+import { GOAL_PRESETS, goalPromptForPreset } from "./goal.ts";
 import { formatCountdown, formatServerClock, generateIdempotencyKey } from "./transcript.ts";
 
 const HARNESS_MODELS_PAGE_LIMIT = 100;
@@ -233,6 +235,8 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
   const [contextMode, setContextMode] = useState("");
   const [effort, setEffort] = useState("");
   const [boxPolicy, setBoxPolicy] = useState<"default" | "harness">("default");
+  const [goalPresetId, setGoalPresetId] = useState<"none" | GoalPreset["id"]>("none");
+  const [goalObjective, setGoalObjective] = useState("");
 
   // Pre-start pool readiness state (`session.pool.resolve`)
   const [readiness, setReadiness] = useState<PoolResolveResponse | null>(null);
@@ -489,6 +493,12 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
     if ((!effectiveHarness && !selectedProfile) || startAction.pending) return;
 
     const opKey = operationIdRef.current;
+    const goalPreset = goalPresetId === "none" ? undefined : GOAL_PRESETS.find((p) => p.id === goalPresetId);
+    const goalText = goalObjective.trim();
+    const goal =
+      goalPreset === undefined || (goalText === "" && prompt.trim() === "")
+        ? undefined
+        : goalPromptForPreset(goalPreset, goalText);
     const payload: Record<string, unknown> = selectedProfile
       ? {
           profile: selectedProfile.name,
@@ -498,6 +508,7 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
           ...(mode ? { mode } : {}),
           ...(contextMode ? { context: contextMode } : {}),
           ...(boxPolicy === "harness" ? { box: "harness" } : {}),
+          ...(goal === undefined ? {} : { goal }),
         }
       : {
           harness: effectiveHarness,
@@ -509,6 +520,7 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
           ...(contextMode ? { context: contextMode } : {}),
           ...(effort.trim() ? { effort: effort.trim() } : {}),
           ...(boxPolicy === "harness" ? { box: "harness" } : {}),
+          ...(goal === undefined ? {} : { goal }),
         };
 
     try {
@@ -867,6 +879,39 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
                 <option value="harness">Собственная песочница харнесса</option>
               </select>
             </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-foreground">Цель сессии (необязательно)</span>
+              <select
+                aria-label="Цель сессии"
+                data-slot="new-session-goal-preset"
+                value={goalPresetId}
+                onChange={(event) => setGoalPresetId(event.target.value as "none" | GoalPreset["id"])}
+                className="rounded-md border border-input bg-card px-2.5 py-1.5 text-xs text-foreground"
+              >
+                <option value="none">Без цели</option>
+                {GOAL_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label} — {preset.summary}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {goalPresetId !== "none" && (
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-foreground">Цель сессии (текст)</span>
+                <Input
+                  aria-label="Текст цели сессии"
+                  data-slot="new-session-goal-objective"
+                  name="goalObjective"
+                  value={goalObjective}
+                  onChange={(event) => setGoalObjective(event.target.value)}
+                  onValueChange={(value) => setGoalObjective(value)}
+                  placeholder="Пусто — цель формулируется из текста задачи"
+                />
+              </label>
+            )}
           </div>
         </Disclosure>
 

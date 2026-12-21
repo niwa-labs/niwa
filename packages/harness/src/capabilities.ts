@@ -127,6 +127,8 @@ export const ControlCapabilitiesSchema = z.object({
   delegation: z.boolean().optional(),
   /** Explicit context compaction (`control.compact`); absent means unsupported. */
   compact: z.boolean().optional(),
+  /** Session Goals (`control.goal`); absent means unsupported. */
+  goal: z.boolean().optional(),
   /** Process topology (`"per-session"` 1:1 default, or `"shared"` 1:N daemon). */
   processModel: ProcessModelSchema.optional(),
 });

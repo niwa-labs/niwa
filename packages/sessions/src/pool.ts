@@ -43,6 +43,12 @@ export interface SessionPoolDeps {
    */
   readonly hasPendingWork?: (ref: SessionRef) => boolean;
   /**
+   * Whether the session holds a goal that is still active. An active goal is work the session is
+   * still doing even while no turn runs (a deferred kickoff, a resumed goal, a goal waiting on a
+   * questionnaire or verification): its warm process is never idle-evicted.
+   */
+  readonly hasActiveGoal?: (ref: SessionRef) => boolean;
+  /**
    * Whether the logical session has ended. A session that ended while its process was being made is
    * not registered: the harness closed it already, and an entry made for it would close it again.
    */
@@ -400,7 +406,7 @@ export class SessionProcessPool implements SessionProcessPoolView {
   /** Whether queued or in-flight work is waiting on the process of `ref`. */
   #hasPendingWork(ref: SessionRef): boolean {
     try {
-      return this.#deps.hasPendingWork?.(ref) === true;
+      return this.#deps.hasPendingWork?.(ref) === true || this.#deps.hasActiveGoal?.(ref) === true;
     } catch {
       // A pool that cannot tell keeps the process: losing one to a failed lookup is the worse failure.
       return true;
