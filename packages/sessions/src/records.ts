@@ -199,8 +199,8 @@ export const ActivityToolSchema = z.string().regex(/^[A-Za-z0-9_.:\-]{1,64}$/);
 /**
  * Something happened in the session: a sign of life. Only that it happened, never what, except for
  * the name of the tool it is a call of (a bounded identifier, never free text) and a decision the
- * harness made on a tool call by itself (without its free-text reason): the latest of each in a
- * throttle window is kept as it was said.
+ * harness made on a tool call by itself (without its free-text reason), and the signature of the
+ * arguments of the latest call: the latest of each in a throttle window is kept as it was said.
  */
 export const SessionActivity = record(
   "session.activity",
@@ -211,6 +211,12 @@ export const SessionActivity = record(
     permission: PermissionMarkSchema.optional(),
     /** The tool the latest call of the window was of. */
     tool: ActivityToolSchema.optional(),
+    /**
+     * The SHA-256 prefix of the arguments of the latest tool call of the window, taken over their
+     * stable JSON so reordered keys match: it tells two calls apart without keeping the arguments,
+     * their paths or their secrets.
+     */
+    sig: z.string().regex(/^[0-9a-f]{12,16}$/).optional(),
   }),
 );
 

@@ -673,6 +673,18 @@ const FOLLOWER_WAIT_MS = 1_000;
 /** The least time between two `session.activity` records of one session. */
 const ACTIVITY_EVERY_MS = 5_000;
 
+/** How many hex digits of the SHA-256 of a tool call's arguments an activity record carries. */
+const ACTIVITY_SIG_HEX = 16;
+
+/**
+ * A short digest of a tool call's arguments, over their stable JSON: two calls with the same
+ * arguments (however their keys were written) have the same signature, and the arguments
+ * themselves — paths, secrets — are never kept.
+ */
+function activitySignature(args: JsonValue): string {
+  return createHash("sha256").update(stableJson(args)).digest("hex").slice(0, ACTIVITY_SIG_HEX);
+}
+
 /** How many launches' boxes are kept in memory for the explanation of a failed start. */
 const MAX_BOX_VIEWS = 64;
 
@@ -2083,6 +2095,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       let pending: PermissionMark | undefined;
       // The latest tool name seen since the last record, when it is a short identifier.
       let pendingTool: string | undefined;
+      // The signature of the latest tool call's arguments seen since the last record.
+      let pendingSig: string | undefined;
       // The model the session is known to run: the harness says it again on every launch, and a
       // record says it once.
       let named = modelOf(ref);
@@ -2168,6 +2182,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 activeAt = -Infinity;
                 pending = undefined;
                 pendingTool = undefined;
+                pendingSig = undefined;
                 // An interrupt that ended no turn says nothing about the turn that begins now. One that was
                 // confirmed while this turn was going ends it, even when the start of the turn is what
                 // reaches the host after the confirmation.
@@ -2510,19 +2525,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   const tool = ActivityToolSchema.safeParse(toolName);
                   if (tool.success) pendingTool = tool.data;
                 }
+                if (event.kind === "tool-call") {
+                  pendingSig = event.input === undefined ? undefined : activitySignature(event.input);
+                }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
                   pool.touch(ref);
                   const permission = pending;
                   const tool = pendingTool;
+                  const sig = pendingSig;
                   pending = undefined;
                   pendingTool = undefined;
+                  pendingSig = undefined;
                   api.db.transaction((tx) => {
                     const rec = markSynced(
                       tx.emit(SessionActivity, {
                         session: ref,
                         ...(permission === undefined ? {} : { permission }),
                         ...(tool === undefined ? {} : { tool }),
+                        ...(sig === undefined ? {} : { sig }),
                       }),
                     );
                     dbRecordActivity(tx.client, ref, rec.at);
