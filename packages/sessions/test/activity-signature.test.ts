@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 
 import { stableJson } from "@niwa-labs/core";
+import type { JsonValue } from "@niwa-labs/core";
 import {
   LifeEventHub,
   harnessId,
@@ -559,6 +560,361 @@ describe("session.activity argument signature", () => {
         { session: started.ref },
         { session: started.ref, tool: "Bash", sig: sigOf(secondArgs) },
       ]);
+    } finally {
+      Date.now = realNow;
+      await host.close();
+      await control.dispose();
+      await home.cleanup();
+    }
+  });
+
+  test("a same-name permission with another call id drops the pending signature while the same call keeps it", async () => {
+    const home = await tempHome();
+    const control = new SigControl();
+    const host = createNiwa({ home: home.path });
+    host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      await host.serve();
+      const started = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+      const firstArgs = { cmd: "first-command" };
+      const secondArgs = { cmd: "second-command" };
+
+      // Turn 1: the permission names another call of the same tool, so the pending signature is dropped.
+      control.emit("native-1", { kind: "turn-started", turn: 1, at: 1 });
+      control.emit("native-1", { kind: "activity", at: 2, detail: "work" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 1;
+      });
+      offset += 1_000;
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "tool-call",
+        at: 3,
+        callId: "c1",
+        name: "Bash",
+        category: "shell",
+        input: firstArgs,
+      });
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "permission",
+        at: 4,
+        callId: "c2",
+        tool: "Bash",
+        outcome: "allowed",
+      });
+      await Bun.sleep(20);
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "activity", at: 5, detail: "work" });
+      control.emit("native-1", { kind: "turn-ended", turn: 1, at: 6, outcome: "completed" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 2;
+      });
+
+      // Turn 2: the permission names the pending call itself, so the signature is kept.
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "turn-started", turn: 2, at: 7 });
+      control.emit("native-1", { kind: "activity", at: 8, detail: "work" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 3;
+      });
+      offset += 1_000;
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "tool-call",
+        at: 9,
+        callId: "c3",
+        name: "Bash",
+        category: "shell",
+        input: secondArgs,
+      });
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "permission",
+        at: 10,
+        callId: "c3",
+        tool: "Bash",
+        outcome: "allowed",
+      });
+      await Bun.sleep(20);
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "activity", at: 11, detail: "work" });
+      control.emit("native-1", { kind: "turn-ended", turn: 2, at: 12, outcome: "completed" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 4;
+      });
+
+      const activities = (await host.records.read({ types: [SessionActivity] }))
+        .filter((record) => record.data.session === started.ref)
+        .map((record) => record.data as { session: string; tool?: string; sig?: string });
+      expect(activities).toEqual([
+        { session: started.ref },
+        { session: started.ref, tool: "Bash" },
+        { session: started.ref },
+        { session: started.ref, tool: "Bash", sig: sigOf(secondArgs) },
+      ]);
+      const text = JSON.stringify(activities);
+      expect(text).not.toContain("first-command");
+      expect(text).not.toContain("second-command");
+      expect(text).not.toContain(sigOf(firstArgs));
+    } finally {
+      Date.now = realNow;
+      await host.close();
+      await control.dispose();
+      await home.cleanup();
+    }
+  });
+
+  test("a same-name tool result with another call id drops the pending signature", async () => {
+    const home = await tempHome();
+    const control = new SigControl();
+    const host = createNiwa({ home: home.path });
+    host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      await host.serve();
+      const started = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+      const args = { cmd: "result-command" };
+
+      // The result names another call of the same tool, so the pending signature is dropped.
+      control.emit("native-1", { kind: "turn-started", turn: 1, at: 1 });
+      control.emit("native-1", { kind: "activity", at: 2, detail: "work" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 1;
+      });
+      offset += 1_000;
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "tool-call",
+        at: 3,
+        callId: "c1",
+        name: "Bash",
+        category: "shell",
+        input: args,
+      });
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "tool-result",
+        at: 4,
+        callId: "c2",
+        name: "Bash",
+        category: "shell",
+        ok: true,
+        output: "done",
+      });
+      await Bun.sleep(20);
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "activity", at: 5, detail: "work" });
+      control.emit("native-1", { kind: "turn-ended", turn: 1, at: 6, outcome: "completed" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === 2;
+      });
+
+      const activities = (await host.records.read({ types: [SessionActivity] }))
+        .filter((record) => record.data.session === started.ref)
+        .map((record) => record.data as { session: string; tool?: string; sig?: string });
+      expect(activities).toEqual([
+        { session: started.ref },
+        { session: started.ref, tool: "Bash" },
+      ]);
+      const text = JSON.stringify(activities);
+      expect(text).not.toContain("result-command");
+      expect(text).not.toContain(sigOf(args));
+    } finally {
+      Date.now = realNow;
+      await host.close();
+      await control.dispose();
+      await home.cleanup();
+    }
+  });
+
+  test("nested objects with reordered keys sign the same while a reordered array signs differently", async () => {
+    const home = await tempHome();
+    const control = new SigControl();
+    const host = createNiwa({ home: home.path });
+    host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      await host.serve();
+      const started = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+      const nested = {
+        outer: { beta: 2, alpha: 1 },
+        rows: [{ second: "b", first: "a" }, { second: "d", first: "c" }],
+      };
+      const reorderedKeys = {
+        rows: [{ first: "a", second: "b" }, { first: "c", second: "d" }],
+        outer: { alpha: 1, beta: 2 },
+      };
+      const reorderedArray = {
+        outer: { alpha: 1, beta: 2 },
+        rows: [{ first: "c", second: "d" }, { first: "a", second: "b" }],
+      };
+      const inputs = [nested, reorderedKeys, reorderedArray];
+
+      for (const [index, input] of inputs.entries()) {
+        const turn = index + 1;
+        const at = index * 6;
+        offset += 5_000;
+        await Bun.sleep(20);
+        control.emit("native-1", { kind: "turn-started", turn, at: at + 1 });
+        control.emit("native-1", { kind: "activity", at: at + 2, detail: "work" });
+        await eventually(async () => {
+          const activities = await host.records.read({ types: [SessionActivity] });
+          return activities.filter((record) => record.data.session === started.ref).length === index * 2 + 1;
+        });
+        offset += 1_000;
+        await Bun.sleep(20);
+        control.emit("native-1", {
+          kind: "tool-call",
+          at: at + 3,
+          callId: `c${String(turn)}`,
+          name: "Bash",
+          category: "shell",
+          input,
+        });
+        await Bun.sleep(20);
+        offset += 5_000;
+        await Bun.sleep(20);
+        control.emit("native-1", { kind: "activity", at: at + 4, detail: "work" });
+        control.emit("native-1", { kind: "turn-ended", turn, at: at + 5, outcome: "completed" });
+        await eventually(async () => {
+          const activities = await host.records.read({ types: [SessionActivity] });
+          return activities.filter((record) => record.data.session === started.ref).length === index * 2 + 2;
+        });
+      }
+
+      const activities = (await host.records.read({ types: [SessionActivity] }))
+        .filter((record) => record.data.session === started.ref)
+        .map((record) => record.data as { session: string; tool?: string; sig?: string });
+      expect(activities).toEqual([
+        { session: started.ref },
+        { session: started.ref, tool: "Bash", sig: sigOf(nested) },
+        { session: started.ref },
+        { session: started.ref, tool: "Bash", sig: sigOf(reorderedKeys) },
+        { session: started.ref },
+        { session: started.ref, tool: "Bash", sig: sigOf(reorderedArray) },
+      ]);
+      expect(activities[3]?.sig).toBe(activities[1]?.sig);
+      expect(activities[5]?.sig).not.toBe(activities[1]?.sig);
+      const text = JSON.stringify(activities);
+      expect(text).not.toContain("outer");
+      expect(text).not.toContain("rows");
+      expect(text).not.toContain("alpha");
+      expect(text).not.toContain("second");
+    } finally {
+      Date.now = realNow;
+      await host.close();
+      await control.dispose();
+      await home.cleanup();
+    }
+  });
+
+  test("falsy defined arguments keep their signature and missing arguments omit it", async () => {
+    const home = await tempHome();
+    const control = new SigControl();
+    const host = createNiwa({ home: home.path });
+    host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      await host.serve();
+      const started = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+      const filled = { flag: false, count: 0, label: "", none: null };
+      const definedInputs: JsonValue[] = [filled, null, false, 0, ""];
+
+      for (const [index, input] of definedInputs.entries()) {
+        const turn = index + 1;
+        const at = index * 6;
+        offset += 5_000;
+        await Bun.sleep(20);
+        control.emit("native-1", { kind: "turn-started", turn, at: at + 1 });
+        control.emit("native-1", { kind: "activity", at: at + 2, detail: "work" });
+        await eventually(async () => {
+          const activities = await host.records.read({ types: [SessionActivity] });
+          return activities.filter((record) => record.data.session === started.ref).length === index * 2 + 1;
+        });
+        offset += 1_000;
+        await Bun.sleep(20);
+        control.emit("native-1", {
+          kind: "tool-call",
+          at: at + 3,
+          callId: `c${String(turn)}`,
+          name: "Bash",
+          category: "shell",
+          input,
+        });
+        await Bun.sleep(20);
+        offset += 5_000;
+        await Bun.sleep(20);
+        control.emit("native-1", { kind: "activity", at: at + 4, detail: "work" });
+        control.emit("native-1", { kind: "turn-ended", turn, at: at + 5, outcome: "completed" });
+        await eventually(async () => {
+          const activities = await host.records.read({ types: [SessionActivity] });
+          return activities.filter((record) => record.data.session === started.ref).length === index * 2 + 2;
+        });
+      }
+
+      // One more turn with no arguments at all: the tool stays and the signature is omitted.
+      const lastTurn = definedInputs.length + 1;
+      const lastAt = definedInputs.length * 6;
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "turn-started", turn: lastTurn, at: lastAt + 1 });
+      control.emit("native-1", { kind: "activity", at: lastAt + 2, detail: "work" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === definedInputs.length * 2 + 1;
+      });
+      offset += 1_000;
+      await Bun.sleep(20);
+      control.emit("native-1", {
+        kind: "tool-call",
+        at: lastAt + 3,
+        callId: "c6",
+        name: "Bash",
+        category: "shell",
+      });
+      await Bun.sleep(20);
+      offset += 5_000;
+      await Bun.sleep(20);
+      control.emit("native-1", { kind: "activity", at: lastAt + 4, detail: "work" });
+      control.emit("native-1", { kind: "turn-ended", turn: lastTurn, at: lastAt + 5, outcome: "completed" });
+      await eventually(async () => {
+        const activities = await host.records.read({ types: [SessionActivity] });
+        return activities.filter((record) => record.data.session === started.ref).length === definedInputs.length * 2 + 2;
+      });
+
+      const activities = (await host.records.read({ types: [SessionActivity] }))
+        .filter((record) => record.data.session === started.ref)
+        .map((record) => record.data as { session: string; tool?: string; sig?: string });
+      expect(activities).toHaveLength(12);
+      const signatures = definedInputs.map((_, index) => activities[index * 2 + 1]?.sig);
+      expect(signatures).toEqual(definedInputs.map((input) => sigOf(input)));
+      expect(new Set(signatures).size).toBe(definedInputs.length);
+      expect(activities[definedInputs.length * 2 + 1]).toEqual({ session: started.ref, tool: "Bash" });
+      const text = JSON.stringify(activities);
+      expect(text).not.toContain("flag");
+      expect(text).not.toContain("count");
+      expect(text).not.toContain("label");
+      expect(text).not.toContain("none");
     } finally {
       Date.now = realNow;
       await host.close();

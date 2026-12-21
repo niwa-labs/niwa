@@ -2562,9 +2562,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     }
                   }
                 } else if (parsedTool?.success === true) {
-                  // An activity or permission mark names a tool but carries no arguments: a
-                  // different tool cannot keep the signature of the pending call.
-                  if (pendingTool?.tool !== parsedTool.data) pendingTool = { tool: parsedTool.data };
+                  // An activity or permission mark names a tool but carries no arguments. A
+                  // mark naming another tool never keeps the pending signature, and a permission
+                  // mark naming another call of the same tool cannot attribute the pending
+                  // call's arguments to it.
+                  const callId = event.kind === "permission" ? event.callId : undefined;
+                  const pendingCall = pendingTool?.callId;
+                  const anotherCall =
+                    callId !== undefined && pendingCall !== undefined && pendingCall !== callId;
+                  if (pendingTool?.tool !== parsedTool.data || anotherCall) {
+                    pendingTool = {
+                      tool: parsedTool.data,
+                      ...(callId === undefined ? {} : { callId }),
+                    };
+                  } else if (pendingTool !== undefined && pendingCall === undefined && callId !== undefined) {
+                    // The mark names the call of the pending tool: remember it for later marks.
+                    pendingTool = { ...pendingTool, callId };
+                  }
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
