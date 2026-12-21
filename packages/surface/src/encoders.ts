@@ -448,8 +448,10 @@ const BRAILLE_LEVELS = ["⣀", "⣄", "⣤", "⣦", "⣶", "⣷", "⣿"] as cons
 const BRAILLE_CYCLE_SEPARATOR = "⢸";
 const BRAILLE_TICKS_PER_CELL = 7;
 const BRAILLE_UNFINISHED_RATIO_CAP = 0.85;
-const PHASE_GLYPHS_UNICODE = ["━", "━", "━", "━", "━"] as const;
-const PHASE_GLYPHS_ASCII = ["#", "+", "!", "x", "-"] as const;
+// Distinct phase shapes keep a 0/N working bar visibly unfinished in plain Unicode:
+// completed solid heavy, working light dashed, attention heavy dashed, failed cross, waiting thin.
+const PHASE_GLYPHS_UNICODE = ["━", "┄", "╍", "╳", "─"] as const;
+const PHASE_GLYPHS_ASCII = ["#", ".", "!", "x", "-"] as const;
 const PHASE_SGR = [
   "\u001b[32m",
   "\u001b[34m",
@@ -598,7 +600,7 @@ export type PhaseCounts =
 export interface PhaseSegmentedBarOptions {
   /** Emit SGR colors per phase (green/blue/yellow/red/dim), terminated with a reset. */
   readonly color?: boolean;
-  /** Render an ASCII phase fallback (`#+!x-`) instead of proportional `━` cells. */
+  /** Render an ASCII phase fallback (`#.!x-`) instead of Unicode phase cells. */
   readonly ascii?: boolean;
 }
 
@@ -622,10 +624,11 @@ function normalizePhaseCounts(counts: PhaseCounts): readonly [number, number, nu
 }
 
 /**
- * Render a Kimi-style proportional phase-segmented bar (`━`) allocated by the
+ * Render a Kimi-style proportional phase-segmented bar allocated by the
  * largest-remainder method across `[completed, working, attention/paused, failed,
- * waiting/queued]`. Optional SGR coloring is reset-terminated; `ascii: true` uses
- * distinct `# + ! x -` phase cells instead of Unicode.
+ * waiting/queued]`. Each phase has a distinct glyph (`━ ┄ ╍ ╳ ─` in Unicode,
+ * `# . ! x -` in ASCII) so active-working cells never read as solid completed
+ * segments. Optional SGR coloring is reset-terminated.
  */
 export function phaseSegmentedBar(
   counts: PhaseCounts,

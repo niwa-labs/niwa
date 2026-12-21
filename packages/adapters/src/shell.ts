@@ -363,6 +363,8 @@ export interface SingleLineOptions {
   readonly ambientSuffix?: readonly string[];
   readonly maxItems?: number;
   readonly includeScope?: boolean;
+  /** Explicit activity/session focus that overrides background-session suppression. */
+  readonly focus?: string;
 }
 
 /** Extract the active worker count from a mission/run item worker-labelled count measure. */
@@ -502,6 +504,20 @@ function sessionIdOf(item: Item): string | undefined {
 
 function isSessionActivity(item: Item): boolean {
   return item.subject.kind === "session" || item.id.startsWith("session/") || item.id.startsWith("session-tree/");
+}
+
+/**
+ * Internal background sessions are marked with `origin: "system"` by the sessions source.
+ * Session alerts (MCP/spend), non-session items, and run-linked sessions are not background rows.
+ */
+function isBackgroundSystemSession(item: Item): boolean {
+  if (item.origin !== "system") return false;
+  if (item.subject.kind !== "session") return false;
+  if (item.slice === "sessions.mcp" || item.slice === "sessions.spend") return false;
+  if (item.id.startsWith("session-mcp/") || item.id.startsWith("session-spend/")) return false;
+  if (item.run !== undefined && item.run.length > 0) return false;
+  if (relatedRefIds(item, "run").length > 0) return false;
+  return true;
 }
 
 function isRunActivity(item: Item): boolean {
@@ -683,17 +699,22 @@ function progressFromNode(node: ProgressNode, parent: ProgressSummary): Progress
  *
  * Every active item with progress is ranked uniformly in view order. Internal supervisor
  * workflow runs, child runs, and worker/child sessions are suppressed, and inner missions
- * linked to a present parent run collapse without double-counting. An explicit focus id
- * selects a nested activity directly before suppression.
+ * linked to a present parent run collapse without double-counting. Background system
+ * sessions stay hidden unless an explicit focus id selects them; an explicit focus id
+ * also selects a nested activity directly before suppression.
  */
 function selectProgressActivities(doc: GlanceDoc, opts: { readonly focus?: string } = {}): ProgressActivity[] {
+  const focus = opts.focus?.trim();
+  const focusActive = focus !== undefined && focus.length > 0;
   const all: Entry[] = [];
   for (const section of doc.sections) {
     if (section.status === "unavailable") continue;
-    for (const item of section.items) all.push({ item, index: all.length });
+    for (const item of section.items) {
+      if (!focusActive && isBackgroundSystemSession(item)) continue;
+      all.push({ item, index: all.length });
+    }
   }
   const withProgress = all.filter((entry) => entry.item.progress !== undefined);
-  const focus = opts.focus?.trim();
   if (focus !== undefined && focus.length > 0) {
     const focusable = withProgress.filter((entry) => !isInactiveActivity(entry.item));
     const ranked: Array<{ readonly entry: Entry; readonly rank: number }> = [];
@@ -1014,8 +1035,17 @@ export function formatGlanceSingleLine(doc: GlanceDoc, opts: SingleLineOptions =
   // Unavailable sections are explicitly distinguished from empty data.
   const unavailableCount = doc.sections.filter((s) => s.status === "unavailable").length;
   const staleCount = doc.sections.filter((s) => s.status === "stale").length;
-  const selectedActivityItems = new Set(selectProgressActivities(doc).map((activity) => activity.item));
+  const focus = opts.focus?.trim();
+  const focusActive = focus !== undefined && focus.length > 0;
+  const selectedActivityItems = new Set(
+    selectProgressActivities(doc, focusActive && focus !== undefined ? { focus } : {}).map((activity) => activity.item),
+  );
   const items = collectOrderedItems(doc)
+    .filter(
+      (item) =>
+        !isBackgroundSystemSession(item) ||
+        (focusActive && focus !== undefined && focusMatchRank(item, focus) !== undefined),
+    )
     .filter((item) => {
       if (item.progress === undefined) return true;
       if (item.severity === "act" || item.severity === "urgent") return true;
@@ -1703,12 +1733,21 @@ function agyChildBarColor(state: ProgressNode["state"]): string {
   return ANSI_DIM;
 }
 
+const AGY_BADGE_TRAILING_SEPARATORS = /[\s·\-—–/|:]+$/u;
+
+function agyStripBadgeSeparators(text: string): string {
+  return text.replace(AGY_BADGE_TRAILING_SEPARATORS, "").trim();
+}
+
 /** Fit a short 1-2 word badge for per-swarm rows without chopping mid-word when avoidable. */
 function agyCompactBadge(text: string, maxWidth: number): string {
-  const clean = escapeForTerminal(text);
   if (maxWidth <= 0) return "";
+  const clean = agyStripBadgeSeparators(escapeForTerminal(text));
+  if (clean.length === 0) return "";
   if (displayWidth(clean) <= maxWidth) return clean;
-  const words = clean.split(" ").filter((w) => w.length > 0);
+  const words = clean
+    .split(/\s+/)
+    .filter((w) => w.length > 0 && !/^[·\-—–/|:]+$/u.test(w));
   if (words.length >= 2) {
     let acc = "";
     for (const word of words) {
@@ -1716,11 +1755,13 @@ function agyCompactBadge(text: string, maxWidth: number): string {
       if (displayWidth(candidate) > maxWidth) break;
       acc = candidate;
     }
-    if (acc.length > 0 && displayWidth(acc) >= Math.min(4, maxWidth)) {
-      return acc;
+    const cleaned = agyStripBadgeSeparators(acc);
+    if (cleaned.length > 0 && displayWidth(cleaned) >= Math.min(4, maxWidth)) {
+      return cleaned;
     }
   }
-  return truncateToWidth(clean, maxWidth);
+  const clipped = agyStripBadgeSeparators(truncateToWidth(clean, maxWidth));
+  return clipped.length > 0 ? clipped : truncateToWidth(clean, maxWidth);
 }
 
 function agyChildLabel(node: ProgressNode): string {
@@ -1824,6 +1865,7 @@ function agyRenderStandaloneLine(
   const bar = brailleToolBar(ticks, {
     width: AGY_STATUSLINE_BAR_WIDTH,
     ascii,
+    style: "waterline",
     done: agyProgressDone(progress),
     ...(estimate === undefined ? {} : { estimate }),
   });
@@ -1845,14 +1887,16 @@ function agyRenderStandaloneLine(
   }
   const meta = metaParts.join(" · ");
   const prefix = "⚡ ";
-  const middle = " [" + bar + "] ";
+  const middle = " " + bar + " ";
   const tail = countText + (meta.length > 0 ? " · " + meta : "");
   const available = Math.max(1, width - displayWidth(prefix) - displayWidth(middle) - displayWidth(tail));
   const label = agyFitTitle(activity.label, available);
   const builder = agyNewLine();
   agyAddPart(builder, color, prefix, ANSI_BOLD_CYAN);
   agyAddPart(builder, color, label, ANSI_BOLD_CYAN);
-  agyAddPart(builder, color, middle, ANSI_CYAN);
+  agyAddPart(builder, color, " ", undefined);
+  agyAddPart(builder, color, bar, ANSI_CYAN);
+  agyAddPart(builder, color, " ", undefined);
   agyAddPart(builder, color, tail, ANSI_DIM);
   return builder;
 }
@@ -2055,11 +2099,11 @@ function agyRenderSummaryLine(
   agyAddPart(builder, color, summaryTail, ANSI_DIM);
   if (pinned !== undefined) {
     const { bar, countText } = agySessionBarParts(pinned, ascii);
-    const tailPlain = "  │  Session [" + bar + "] " + countText;
+    const tailPlain = "  │  Session " + bar + " " + countText;
     if (displayWidth(builder.plain) + displayWidth(tailPlain) <= width) {
       agyAddPart(builder, color, "  │  ", ANSI_DIM);
       agyAddPart(builder, color, "Session ", ANSI_BOLD_CYAN);
-      agyAddPart(builder, color, "[" + bar + "]", ANSI_CYAN);
+      agyAddPart(builder, color, bar, ANSI_CYAN);
       agyAddPart(builder, color, " " + countText, ANSI_DIM);
     }
   }
@@ -2084,14 +2128,14 @@ function agyRenderActivityRow(
 
   if (!hasChildren) {
     const { bar, countText } = agySessionBarParts(activity, ascii);
-    const tail = " [" + bar + "] " + countText;
+    const tail = " " + bar + " " + countText;
     const avail = Math.max(1, width - displayWidth(prefix) - displayWidth(tail));
     const badge = displayWidth(paddedBadge) <= avail ? paddedBadge : agyCompactBadge(activity.label, avail);
     const builder = agyNewLine();
     agyAddPart(builder, color, prefix, ANSI_DIM);
     agyAddPart(builder, color, badge, ANSI_BOLD_CYAN);
     agyAddPart(builder, color, " ", undefined);
-    agyAddPart(builder, color, "[" + bar + "]", ANSI_CYAN);
+    agyAddPart(builder, color, bar, ANSI_CYAN);
     agyAddPart(builder, color, " " + countText, ANSI_DIM);
     return builder;
   }
@@ -2144,6 +2188,7 @@ function agySessionBarParts(
   const bar = brailleToolBar(ticks, {
     width: AGY_STATUSLINE_BAR_WIDTH,
     ascii,
+    style: "waterline",
     done: agyProgressDone(progress),
     ...(estimate === undefined ? {} : { estimate }),
   });
@@ -2158,14 +2203,14 @@ function agyRenderSessionLine(
   ascii: boolean,
 ): AgyLineBuilder {
   const { bar, countText } = agySessionBarParts(activity, ascii);
-  const fixed = "   ↳ Session [" + bar + "] " + countText + " · ";
+  const fixed = "   ↳ Session " + bar + " " + countText + " · ";
   const available = Math.max(1, width - displayWidth(fixed));
   const label = agyFitTitle(activity.label, available);
   const builder = agyNewLine();
   agyAddPart(builder, color, "   ", undefined);
   agyAddPart(builder, color, "↳ ", ANSI_DIM);
   agyAddPart(builder, color, "Session ", ANSI_BOLD_CYAN);
-  agyAddPart(builder, color, "[" + bar + "]", ANSI_CYAN);
+  agyAddPart(builder, color, bar, ANSI_CYAN);
   agyAddPart(builder, color, " " + countText, ANSI_DIM);
   agyAddPart(builder, color, " · " + label, ANSI_DIM);
   return builder;
@@ -2186,6 +2231,8 @@ function agyFindPinnedSession(
   opts: RenderAgyStatuslineMultilineOptions,
 ): ProgressActivity | undefined {
   const stdin = opts.stdin;
+  const focusRaw = opts.focus?.trim();
+  const focus = focusRaw !== undefined && focusRaw.length > 0 ? focusRaw : undefined;
   const orderedIds: string[] = [];
   for (const raw of [opts.currentSessionId, stdin?.conversationId, stdin?.sessionId]) {
     if (typeof raw !== "string") continue;
@@ -2201,6 +2248,7 @@ function agyFindPinnedSession(
   const candidates: ProgressActivity[] = [];
   const add = (item: Item): void => {
     if (seen.has(item) || item.progress === undefined || isInactiveActivity(item) || !isSessionActivity(item)) return;
+    if (isBackgroundSystemSession(item) && !(focus !== undefined && focusMatchRank(item, focus) !== undefined)) return;
     if (item === primaryItem) return;
     const candidateSession = sessionIdOf(item);
     if (primarySessionId !== undefined && candidateSession === primarySessionId) return;

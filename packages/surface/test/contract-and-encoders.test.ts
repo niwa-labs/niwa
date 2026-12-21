@@ -332,12 +332,18 @@ describe("text encoders & Unicode display width", () => {
   });
 
   test("renders largest-remainder phase-segmented bars with SGR colors and ASCII fallback", () => {
-    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10)).toBe("━━━━━━━━━━");
-    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10, { ascii: true })).toBe("####++!x--");
-    expect(phaseSegmentedBar([1, 1, 1, 0, 0], 10, { ascii: true })).toBe("####+++!!!");
+    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10)).toBe("━━━━┄┄╍╳──");
+    expect(phaseSegmentedBar([1, 1, 1, 1, 1], 10)).toBe("━━┄┄╍╍╳╳──");
+    const workingOnly = phaseSegmentedBar([0, 5, 0, 0, 0], 10);
+    expect(workingOnly).toBe("┄".repeat(10));
+    expect(workingOnly).not.toContain("━");
+    expect(phaseSegmentedBar([0, 5, 0, 0, 0], 10, { ascii: true })).toBe(".".repeat(10));
+    expect(phaseSegmentedBar([0, 0, 0, 0, 0], 5)).toBe("─────");
+    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10, { ascii: true })).toBe("####..!x--");
+    expect(phaseSegmentedBar([1, 1, 1, 0, 0], 10, { ascii: true })).toBe("####...!!!");
     expect(
       phaseSegmentedBar({ completed: 2, working: 1, paused: 1, failed: 1, queued: 1 }, 6, { ascii: true }),
-    ).toBe("##+!x-");
+    ).toBe("##.!x-");
     expect(phaseSegmentedBar([0, 0, 0, 0, 0], 5, { ascii: true })).toBe("-----");
 
     const colored = phaseSegmentedBar([2, 2, 1, 1, 1], 10, { color: true });
@@ -347,10 +353,10 @@ describe("text encoders & Unicode display width", () => {
     expect(colored).toContain("\x1b[31m");
     expect(colored.endsWith("\x1b[0m")).toBe(true);
     expect(colored).not.toContain("\x1b]");
-    expect(colored.replace(/\x1b\[[0-9;]*m/g, "")).toBe("━━━━━━━━━━");
+    expect(colored.replace(/\x1b\[[0-9;]*m/g, "")).toBe("━━━┄┄┄╍╍╳─");
     expect(phaseSegmentedBar([1, 1], 6, { ascii: true, color: true })).not.toContain("━");
     expect(displayWidth(phaseSegmentedBar([1, 2, 3], 999))).toBeLessThanOrEqual(40);
     expect(displayWidth(phaseSegmentedBar([1, 2, 3], 0, { ascii: true }))).toBe(1);
-    expect(phaseSegmentedBar([Number.NaN, 1], 4, { ascii: true })).toMatch(/^[#+!x-]{4}$/);
+    expect(phaseSegmentedBar([Number.NaN, 1], 4, { ascii: true })).toMatch(/^[#.!x-]{4}$/);
   });
 });
