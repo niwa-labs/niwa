@@ -763,3 +763,222 @@ test("real sessions isolate persisted context hashes across distinct sessions", 
     await home.cleanup();
   }
 });
+
+test("hash persistence failure rolls back accepted transition atomically on send, start, and ready", async () => {
+  // 1. session.send fault injection: journal must NOT commit accepted without hash rows.
+  {
+    const home = await tempHome();
+    let host: Host | undefined;
+    const serve = async (control: Control) => {
+      host = createNiwa({ home: home.path });
+      const instance = {
+        id: harness, kind: harnessKind("environment-fixture"), machine: machineId("local-test"), home: home.path,
+        sides: { control: { start: true, resume: true, send: true, interrupt: true, ask: true, structuredOutput: true, launch: { model: true, effort: [], modes: [] } } },
+      };
+      host.use(
+        sessions({ harnesses: [{ instance, control }], sandbox: sandbox({ adapter: unconfined() }), environmentContext: {} }),
+        plugin("atomic-send-fixture", api => {
+          api.offer(SESSION_ENVIRONMENT_CONTEXT, {
+            id: "state",
+            sections: () => [{ id: "note", channel: "turnContext", tier: "volatile", text: "Atomic note" }],
+          });
+        }),
+      );
+      await host.serve();
+      return host;
+    };
+    try {
+      const first = new Control();
+      const initial = await serve(first);
+      const started = await initial.call(sessionStart, { harness, cwd: home.path, prompt: "" });
+
+      // Inject a SQLite trigger that aborts any insert into session_context_hashes.
+      const faultDb = new Database(join(home.path, "journal.db"));
+      faultDb.exec(`
+        CREATE TRIGGER fail_context_hash_insert
+        BEFORE INSERT ON session_context_hashes
+        BEGIN
+          SELECT RAISE(ABORT, 'injected context hash fault');
+        END;
+      `);
+      faultDb.close();
+
+      await expect(initial.call(sessionSend, { session: started.ref, message: "first real turn" }))
+        .rejects.toThrow("injected context hash fault");
+      // The harness accepted the send, so the fault happened strictly at hash commit time.
+      expect(first.messages).toHaveLength(1);
+      expect(readContextHashRows(home.path, started.ref)).toEqual([]);
+
+      const inputRows = await initial.records.read({ types: [SessionEnvironmentInput] });
+      const states = inputRows.map(row => SessionEnvironmentInput.schema.parse(row.data).state);
+      expect(states).toContain("dispatching");
+      expect(states).not.toContain("accepted");
+
+      // After removing the trigger and restarting, cold resume must see the uncommitted
+      // transition and require reconciliation instead of silently re-sending unchanged context.
+      const cleanDb = new Database(join(home.path, "journal.db"));
+      cleanDb.exec("DROP TRIGGER fail_context_hash_insert;");
+      cleanDb.close();
+      await initial.close();
+
+      const second = new Control();
+      const restarted = await serve(second);
+      await expect(restarted.call(sessionResume, { session: started.ref, prompt: "after restart" }))
+        .rejects.toThrow("reconcile");
+      expect(second.resumed).toEqual([]);
+    } finally {
+      await host?.close();
+      await home.cleanup();
+    }
+  }
+
+  // 2. session.start fault injection: accepted and session_context_hashes roll back together.
+  {
+    const home = await tempHome();
+    const control = new Control();
+    const host = createNiwa({ home: home.path });
+    const instance = {
+      id: harness, kind: harnessKind("environment-fixture"), machine: machineId("local-test"), home: home.path,
+      sides: { control: { start: true, resume: true, send: true, interrupt: true, ask: true, structuredOutput: true, launch: { model: true, effort: [], modes: [] } } },
+    };
+    host.use(
+      sessions({ harnesses: [{ instance, control }], sandbox: sandbox({ adapter: unconfined() }), environmentContext: {} }),
+      plugin("atomic-start-fixture", api => {
+        api.offer(SESSION_ENVIRONMENT_CONTEXT, {
+          id: "state",
+          sections: () => [{ id: "note", channel: "turnContext", tier: "volatile", text: "Atomic start note" }],
+        });
+      }),
+    );
+    try {
+      await host.serve();
+      const faultDb = new Database(join(home.path, "journal.db"));
+      faultDb.exec(`
+        CREATE TRIGGER fail_start_hash_insert
+        BEFORE INSERT ON session_context_hashes
+        BEGIN
+          SELECT RAISE(ABORT, 'injected start hash fault');
+        END;
+      `);
+      faultDb.close();
+
+      await expect(host.call(sessionStart, { harness, cwd: home.path, prompt: "start turn" }))
+        .rejects.toThrow("injected start hash fault");
+      expect(readContextHashRows(home.path)).toEqual([]);
+      const inputRows = await host.records.read({ types: [SessionEnvironmentInput] });
+      expect(inputRows.map(row => SessionEnvironmentInput.schema.parse(row.data).state)).not.toContain("accepted");
+      const readyRows = await host.records.read({ types: [SessionEnvironmentReady] });
+      expect(readyRows).toEqual([]);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  }
+
+  // 3. ready() fault injection: SessionEnvironmentReady and hash upsert roll back together.
+  {
+    const home = await tempHome();
+    const refA = sessionRef(sessionId(harness, "ready-fault-session"));
+    const preparedPlans = new Map<string, PreparedContext>();
+    const control: SessionControl = {
+      contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
+      async start() { throw new Error("unused"); },
+      async resume() {},
+      async send() { return { status: "started", turn: 1 }; },
+      async interrupt() {},
+      async ask() { throw new Error("unused"); },
+      async *life() {},
+      async state() { return "idle"; },
+    };
+    const prepAction = actionRef("ready-fault.prepare", {
+      description: "Prepare context for ready fault test",
+      input: z.object({ op: z.string() }),
+      output: z.object({ revision: z.string() }),
+    });
+    const acceptAction = actionRef("ready-fault.accept", {
+      description: "Accept prepared context without session id",
+      input: z.object({ op: z.string(), revision: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+    });
+    const bindAction = actionRef("ready-fault.bind", {
+      description: "Bind accepted revision to session",
+      input: z.object({ revision: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(
+      plugin("ready-fault-provider", api => {
+        api.offer(SESSION_ENVIRONMENT_CONTEXT, {
+          id: "state",
+          sections: () => [{ id: "note", channel: "turnContext", tier: "volatile", text: "Ready fault note" }],
+        });
+      }),
+      plugin("sessions", api => {
+        api.declare(SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput, SessionBoxManifest);
+        api.db.migrate(SESSIONS_MIGRATIONS);
+        const lc = launchContext(api, {});
+        api.action(action(prepAction, {
+          recovery: "repeat",
+          effect: "record",
+          run: async (input, ctx) => {
+            const plan = await lc.prepare({ ...ctx, operationId: input.op }, {
+              mark: `mark-${input.op}`, harness, control, stage: "start", cwd: home.path, disabled: [],
+            });
+            preparedPlans.set(plan!.revision, plan!);
+            return { revision: plan!.revision };
+          },
+        }));
+        api.action(action(acceptAction, {
+          recovery: "repeat",
+          effect: "record",
+          run: async (input, ctx) => {
+            const plan = preparedPlans.get(input.revision);
+            await lc.first(ctx, plan, input.op, true, async () => ({ ok: true }), r => r.ok);
+            return { ok: true };
+          },
+        }));
+        api.action(action(bindAction, {
+          recovery: "repeat",
+          effect: "record",
+          run: async (input, ctx) => {
+            await lc.ready(ctx, refA, preparedPlans.get(input.revision));
+            return { ok: true };
+          },
+        }));
+      }),
+    );
+    try {
+      await host.serve();
+      await host.call(prepAction, { op: "rf-rev-1" });
+      await host.call(acceptAction, { op: "rf-acc-1", revision: "rf-rev-1" });
+      expect(readContextHashRows(home.path, refA)).toEqual([]);
+
+      const faultDb = new Database(join(home.path, "journal.db"));
+      faultDb.exec(`
+        CREATE TRIGGER fail_ready_hash_insert
+        BEFORE INSERT ON session_context_hashes
+        BEGIN
+          SELECT RAISE(ABORT, 'injected ready hash fault');
+        END;
+      `);
+      faultDb.close();
+
+      await expect(host.call(bindAction, { revision: "rf-rev-1" })).rejects.toThrow("injected ready hash fault");
+      expect(readContextHashRows(home.path, refA)).toEqual([]);
+      expect(await host.records.read({ types: [SessionEnvironmentReady] })).toEqual([]);
+
+      // After clearing the fault, retrying ready() commits both ready and hashes atomically.
+      const cleanDb = new Database(join(home.path, "journal.db"));
+      cleanDb.exec("DROP TRIGGER fail_ready_hash_insert;");
+      cleanDb.close();
+
+      await host.call(bindAction, { revision: "rf-rev-1" });
+      expect(await host.records.read({ types: [SessionEnvironmentReady] })).toHaveLength(1);
+      expect(readContextHashRows(home.path, refA).find(r => r.section_id === "ready-fault-provider:state:note")?.sha256)
+        .toBe(sha256("Ready fault note"));
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  }
+});

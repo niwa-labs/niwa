@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { ArtifactRefSchema, effectPossibleAfter, record, stableJson } from "@niwa-labs/core";
-import type { ActionContext } from "@niwa-labs/core";
+import type { ActionContext, ActionDbTransaction } from "@niwa-labs/core";
 import type { Prompt, SessionControl, ToolsMode } from "@niwa-labs/harness";
 import { offerKey } from "@niwa-labs/plugin";
 import type { PluginApi } from "@niwa-labs/plugin";
@@ -290,15 +290,6 @@ export function launchContext(
     if (session === undefined || !api.db?.open) return new Map();
     return dbGetContextHashes(api.db.client, session);
   };
-  const persistHashes = (session: SessionRef, revision: string, direct?: readonly SectionHashEntry[]) => {
-    if (!api.db?.open) return;
-    const hashes = direct ?? planned(revision)?.turnHashes;
-    if (hashes === undefined || hashes.length === 0) return;
-    const at = Date.now();
-    api.db.transaction((tx) => {
-      dbUpsertContextHashes(tx.client, session, hashes, at);
-    });
-  };
   const rank = { constant: 0, stable: 1, volatile: 2 } as const;
   const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const lanes = new Map<string, Promise<unknown>>();
@@ -419,15 +410,37 @@ export function launchContext(
     return { revision, request, systemAppend, turn: text, ...(turnHashes.length === 0 ? {} : { turnHashes }) };
   };
 
+  const readyInTx = (
+    tx: ActionDbTransaction,
+    session: SessionRef,
+    info: Pick<PreparedContext, "revision" | "turnHashes"> | undefined,
+  ) => {
+    if (info === undefined) return;
+    tx.emit(SessionEnvironmentReady, { session, revision: info.revision });
+    if (dispatchState(info.revision) === "accepted") {
+      const hashes = info.turnHashes ?? planned(info.revision)?.turnHashes;
+      if (hashes !== undefined && hashes.length > 0) {
+        dbUpsertContextHashes(tx.client, session, hashes, Date.now());
+      }
+    }
+  };
+
   const ready = async (
     ctx: ActionContext,
     session: SessionRef,
     info: Pick<PreparedContext, "revision" | "turnHashes"> | undefined,
   ) => {
     if (info === undefined) return;
-    await ctx.emit(SessionEnvironmentReady, { session, revision: info.revision });
-    if (dispatchState(info.revision) === "accepted") {
-      persistHashes(session, info.revision, info.turnHashes);
+    const isAccepted = dispatchState(info.revision) === "accepted";
+    const hashes = isAccepted ? (info.turnHashes ?? planned(info.revision)?.turnHashes) : undefined;
+    if (isAccepted && hashes !== undefined && hashes.length > 0 && api.db?.open) {
+      const at = Date.now();
+      ctx.db.transaction((tx) => {
+        tx.emit(SessionEnvironmentReady, { session, revision: info.revision });
+        dbUpsertContextHashes(tx.client, session, hashes, at);
+      });
+    } else {
+      await ctx.emit(SessionEnvironmentReady, { session, revision: info.revision });
     }
   };
 
@@ -441,6 +454,7 @@ export function launchContext(
     accepted = (_result: T) => true,
     session?: SessionRef,
     turnHashes?: readonly SectionHashEntry[],
+    sessionOf?: (result: T) => SessionRef,
   ): Promise<T> => {
     const serialized = (lanes.get(revision) ?? Promise.resolve()).catch(() => undefined).then(async () => {
       const state = dispatchState(revision);
@@ -458,10 +472,16 @@ export function launchContext(
         throw error;
       }
       const isAccepted = accepted(result);
-      await ctx.emit(SessionEnvironmentInput, { revision, operation, state: isAccepted ? "accepted" : "uncertain" });
-      if (isAccepted) {
-        const target = session ?? sessionOfRevision(revision);
-        if (target !== undefined) persistHashes(target, revision, turnHashes);
+      const target = isAccepted ? (session ?? sessionOf?.(result) ?? sessionOfRevision(revision)) : undefined;
+      const hashes = isAccepted && target !== undefined ? (turnHashes ?? planned(revision)?.turnHashes) : undefined;
+      if (target !== undefined && hashes !== undefined && hashes.length > 0 && api.db?.open) {
+        const at = Date.now();
+        ctx.db.transaction((tx) => {
+          tx.emit(SessionEnvironmentInput, { revision, operation, state: "accepted" });
+          dbUpsertContextHashes(tx.client, target, hashes, at);
+        });
+      } else {
+        await ctx.emit(SessionEnvironmentInput, { revision, operation, state: isAccepted ? "accepted" : "uncertain" });
       }
       return result;
     });
@@ -474,7 +494,7 @@ export function launchContext(
   };
 
   return {
-    prepare, ready, current,
+    prepare, ready, readyInTx, current,
     async first<T>(
       ctx: ActionContext,
       info: PreparedContext | undefined,
@@ -483,9 +503,10 @@ export function launchContext(
       work: (text?: string) => Promise<T>,
       accepted?: (result: T) => boolean,
       session?: SessionRef,
+      sessionOf?: (result: T) => SessionRef,
     ) {
       if (info?.turn === undefined || !realInput) return work();
-      return dispatch(ctx, info.revision, operation, info.turn, work, true, accepted, session, info.turnHashes);
+      return dispatch(ctx, info.revision, operation, info.turn, work, true, accepted, session, info.turnHashes, sessionOf);
     },
     async input<T>(ctx: ActionContext, session: SessionRef, operation: string, realInput: boolean, work: (text?: string) => Promise<T>, canStart = true) {
       if (!realInput) return work();

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { TOKEN_ENV } from "@niwa-labs/core";
+import { z } from "zod";
+import { TOKEN_ENV, action, actionName, grant, principalOf } from "@niwa-labs/core";
+import { plugin } from "@niwa-labs/plugin";
 
 import {
   Unsupported,
@@ -23,11 +25,12 @@ import type {
   StartOptions,
   StartedSession,
 } from "@niwa-labs/harness";
-import { createNiwa, openBoxes, tempHome } from "@niwa-labs/testing";
+import { connect, createNiwa, openBoxes, tempHome } from "@niwa-labs/testing";
 
 import {
   SessionEnded,
   SessionForked,
+  SessionMarked,
   SessionStarted,
   openSession,
   sessionEnd,
@@ -41,8 +44,9 @@ import {
 
 class ForkableControl implements SessionControl {
   readonly tokens = new Map<string, string | undefined>();
-  readonly forkCalls: Array<{ readonly parent: string; readonly at?: string; readonly token?: string }> = [];
+  readonly forkCalls: Array<{ readonly parent: string; readonly at?: string; readonly token?: string; readonly actions?: readonly string[] }> = [];
   readonly closed: string[] = [];
+  onClose?: (native: string) => Promise<void> | void;
   stateByNative = new Map<string, SessionState>();
   failAfterNamed: Error | undefined;
   private seq = 0;
@@ -92,6 +96,7 @@ class ForkableControl implements SessionControl {
       parent: id.native,
       ...(options?.at === undefined ? {} : { at: options.at }),
       ...(childToken === undefined ? {} : { token: childToken }),
+      ...(options?.visible === undefined ? {} : { actions: [...options.visible.actions] }),
     });
     this.tokens.set(childNative, childToken);
     this.stateByNative.set(childNative, "idle");
@@ -131,6 +136,7 @@ class ForkableControl implements SessionControl {
 
   async close(id: SessionId): Promise<void> {
     this.closed.push(id.native);
+    await this.onClose?.(id.native);
     this.stateByNative.set(id.native, "unknown");
     this.push(id.native, { kind: "turn-discarded", turn: 0 });
   }
@@ -259,6 +265,154 @@ describe("session.fork", () => {
       await expect(
         host.call(sessionFork, { session: { harness: "fork-no", native: "x" } }),
       ).rejects.toBeInstanceOf(Unsupported);
+    } finally {
+      await host.close();
+      await rm(home.path, { recursive: true, force: true });
+    }
+  });
+
+  test("maxWarm=2 evicts idle sibling when forking a warm parent", async () => {
+    const home = await tempHome();
+    const forkControl = new ForkableControl("fork-pool");
+    let now = 1_000;
+    const host = createNiwa({ home: home.path });
+    host.use(
+      sessions({
+        sandbox: openBoxes(),
+        harnesses: [{ instance: makeHarness("fork-pool", true), control: forkControl }],
+        pool: { idleTimeoutMs: 0, maxWarm: 2, clock: () => now },
+      }),
+    );
+    await host.serve();
+    try {
+      const sibling = await openSession(host, { harness: "fork-pool", prompt: "" });
+      now += 100;
+      const parent = await openSession(host, { harness: "fork-pool", prompt: "" });
+      now += 100;
+
+      const siblingNative = sessionOf(sibling.ref).native;
+      const parentNative = sessionOf(parent.ref).native;
+
+      const forked = await parent.fork();
+      const childNative = sessionOf(forked.ref).native;
+
+      // Idle sibling was evicted to make room; parent stayed protected and warm alongside child.
+      expect(forkControl.closed).toEqual([siblingNative]);
+      expect(await forkControl.state(sessionId(harnessId("fork-pool"), siblingNative))).toBe("unknown");
+      expect(await forkControl.state(sessionId(harnessId("fork-pool"), parentNative))).toBe("idle");
+      expect(await forkControl.state(sessionId(harnessId("fork-pool"), childNative))).toBe("idle");
+    } finally {
+      await host.close();
+      await rm(home.path, { recursive: true, force: true });
+    }
+  });
+
+  test("session caller ceiling bounds child authority on a run-owned parent and post-async grant revocation refuses fork", async () => {
+    const home = await tempHome();
+    const forkControl = new ForkableControl("fork-auth");
+    const host = createNiwa({ home: home.path });
+    const probePlugin = plugin("probe-ops", (api) => {
+      api.action(
+        action("probe.read", {
+          description: "Read probe",
+          effect: "read",
+          world: "local",
+          recovery: "repeat",
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          run: () => ({ ok: true }),
+        }),
+      );
+      api.action(
+        action("probe.write", {
+          description: "Write probe",
+          effect: "write",
+          world: "local",
+          recovery: "do-not-repeat",
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          run: () => ({ ok: true }),
+        }),
+      );
+    });
+    host.use(probePlugin);
+    host.use(
+      sessions({
+        sandbox: openBoxes(),
+        harnesses: [{ instance: makeHarness("fork-auth", true), control: forkControl }],
+        niwaMcp: { command: "echo", args: [] },
+        pool: { idleTimeoutMs: 0, maxWarm: 2 },
+      }),
+    );
+    await host.serve();
+    try {
+      const runPrincipal = principalOf("run", "run-parent");
+      const runClient = await connect({
+        home: home.path,
+        id: "run-parent-client",
+        token: host.issueToken(runPrincipal, {
+          grant: grant([
+            "call:session.start",
+            "call:session.fork",
+            "call:probe.read",
+            "call:probe.write",
+          ]),
+        }),
+      });
+      const parent = await openSession(runClient, {
+        harness: "fork-auth",
+        prompt: "",
+        visible: { actions: ["probe.read", "probe.write"] },
+      });
+
+      // An idle session gives pool.makeRoom an eviction step so we can test mid-async revocation.
+      await openSession(host, { harness: "fork-auth", prompt: "" });
+
+      // A narrower session caller forking its own run-owned parent session must NOT inherit probe.write.
+      const markedRows = await host.records.read({ types: [SessionMarked] });
+      const parentMark = SessionMarked.schema.parse(
+        markedRows.find((r) => SessionMarked.schema.parse(r.data).session === parent.ref)!.data,
+      ).mark;
+      const narrowPrincipal = principalOf("session", parentMark);
+      const narrowToken = host.issueToken(narrowPrincipal, {
+        grant: grant([
+          "call:session.fork",
+          "call:probe.read",
+        ]),
+      });
+      const narrowClient = await connect({
+        home: home.path,
+        id: "narrow-client",
+        token: narrowToken,
+      });
+      try {
+        const forked = await narrowClient.call(sessionFork, { session: parent.id });
+        const call = forkControl.forkCalls.at(-1)!;
+        expect(call.actions).toContain("probe.read");
+        expect(call.actions).not.toContain("probe.write");
+        expect(forked.parent).toBe(parent.id);
+
+        // Spawn another idle sibling and revoke the caller's grant mid-makeRoom eviction
+        // so post-async authority revalidation rejects before control.fork is called.
+        await host.call(sessionEnd, { session: forked.session, reason: "cleanup" });
+        const victim = await openSession(host, { harness: "fork-auth", prompt: "" });
+        const victimNative = sessionOf(victim.ref).native;
+        const forksBefore = forkControl.forkCalls.length;
+        forkControl.onClose = async (closedNative) => {
+          if (closedNative === victimNative) {
+            await host.call(actionName("access.grant.close"), {
+              principal: narrowPrincipal,
+              reason: "revoked mid-fork",
+            });
+          }
+        };
+        await expect(narrowClient.call(sessionFork, { session: parent.id })).rejects.toThrow();
+        expect(forkControl.forkCalls.length).toBe(forksBefore);
+        forkControl.onClose = undefined;
+      } finally {
+        await narrowClient.close();
+        await runClient.close();
+      }
     } finally {
       await host.close();
       await rm(home.path, { recursive: true, force: true });

@@ -2565,9 +2565,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     }
                   }
                 } else if (parsedTool?.success === true) {
-                  // An activity or permission mark names a tool but carries no arguments: a
-                  // different tool cannot keep the signature of the pending call.
-                  if (pendingTool?.tool !== parsedTool.data) pendingTool = { tool: parsedTool.data };
+                  // An activity or permission mark names a tool but carries no arguments. A
+                  // mark naming another tool never keeps the pending signature, and a permission
+                  // mark naming another call of the same tool cannot attribute the pending
+                  // call's arguments to it.
+                  const callId = event.kind === "permission" ? event.callId : undefined;
+                  const pendingCall = pendingTool?.callId;
+                  const anotherCall =
+                    callId !== undefined && pendingCall !== undefined && pendingCall !== callId;
+                  if (pendingTool?.tool !== parsedTool.data || anotherCall) {
+                    pendingTool = {
+                      tool: parsedTool.data,
+                      ...(callId === undefined ? {} : { callId }),
+                    };
+                  } else if (pendingTool !== undefined && pendingCall === undefined && callId !== undefined) {
+                    // The mark names the call of the pending tool: remember it for later marks.
+                    pendingTool = { ...pendingTool, callId };
+                  }
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
@@ -4479,6 +4493,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const effectiveContext: ContextMode = reserved.context ?? input.context ?? DEFAULT_CONTEXT_MODE;
             const reservedOriginKind = reserved.originKind ?? originKindOf(ctx.caller);
             const reservedBackground = reserved.background ?? classifySessionBackground(reservedOriginKind, input.background);
+            const preparedRow = reserved.mark === undefined ? undefined
+              : api.journal?.()?.find({ type: SessionEnvironmentPrepared.name, field: "mark", equals: reserved.mark }).at(-1);
+            const preparedForMark = preparedRow === undefined ? undefined : SessionEnvironmentPrepared.schema.parse(preparedRow.data);
             ctx.db.transaction((tx) => {
               const startedRec = markSynced(
                 tx.emit(SessionStarted, {
@@ -4529,14 +4546,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               if (reserved.mark !== undefined) {
                 const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark: reserved.mark }));
                 dbRecordMark(tx.client, ref, reserved.mark, markedRec.at);
+                if (preparedForMark !== undefined) {
+                  launchEnvironment.readyInTx(tx, ref, preparedForMark);
+                }
               }
             });
-            if (reserved.mark !== undefined) {
-              const row = api.journal?.()?.find({ type: SessionEnvironmentPrepared.name, field: "mark", equals: reserved.mark }).at(-1);
-              if (row !== undefined) {
-                await launchEnvironment.ready(ctx, ref, SessionEnvironmentPrepared.schema.parse(row.data));
-              }
-            }
             await ctx.emit(SessionInputSending, { session: ref, operation, digest });
             const reason = "the start was cut off after its harness named the session, while its prompt was going";
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
@@ -4862,7 +4876,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             named: async (named) => {
               await ctx.emit(SessionStartNamed, { operation, session: sessionRef(named) });
             },
-          })), (started) => started.first !== undefined,
+          })),
+          (started) => started.first !== undefined,
+          undefined,
+          (started) => sessionRef(started.session),
         );
         const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
           const normalizedFail = normalizeDispatchError(error, retryNow());
@@ -4952,8 +4969,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (fenced) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
           const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark }));
           dbRecordMark(tx.client, ref, mark, markedRec.at);
+          launchEnvironment.readyInTx(tx, ref, contextPlan);
         });
-        await launchEnvironment.ready(ctx, ref, contextPlan);
         // The session has a name only now, so the input of its prompt is written once the harness took it; a start
         // without a prompt is written too, so a retry of it finds the session it made. A prompt the harness took
         // as a turn is a tracked turn, so the handle of the first turn is answered and can be waited for.
@@ -7462,8 +7479,14 @@ ${message}`,
               }
               const restored = lastLaunchOf(parentRef);
               const ownerRun = ownerRunOf(parentRef);
-              const issuer = issuerForAttach(parentRef, ctx.caller, restored);
-              const { visible, rules } = narrowRequestedForIssuer(
+              if (ownerRun !== undefined && runGrantClosed(ownerRun)) {
+                throw new SessionRefusal("ended-session", "the owning run's grant is closed");
+              }
+              // Never substitute the owning run for an invoking session/client caller:
+              // the child's authority is capped by both the parent and the caller.
+              const issuer =
+                ctx.caller.kind === "handler" ? (restored?.parent ?? ctx.caller) : ctx.caller;
+              const { requested, visible, rules } = narrowRequestedForIssuer(
                 issuer,
                 parentId.harness,
                 restored,
@@ -7534,19 +7557,44 @@ ${message}`,
                 });
               launch = withPreparedBox(launch, contextPlan) ?? launch;
 
-              const tokenParent =
-                ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
-                  ? (restored?.parent ?? persistentGrantParentOf(issuer))
-                  : issuer;
-              const childToken = tokenFor(childMark, rules, tokenParent, fenced);
-              const childServers = serversOf(
-                visible.actions,
-                childMark,
-                childToken,
-                fenced ? mcpTransportFor(childMark, tokenParent) : undefined,
-              );
+              // Reserve a warm slot for the new child process; `releaseParent` keeps parent protected.
+              await pool.makeRoom(parentId.harness);
 
-              await pool.makeRoom(parentId.harness, parentRef);
+              // Revalidate caller and grant authority after async launch/environment/pool prep.
+              let childToken: Token;
+              let childServers: readonly McpServerSpec[] | undefined;
+              try {
+                checkActiveControl(parentRef, ctx.caller);
+                if (ended(parentRef)) {
+                  throw new SessionRefusal("ended-session", "the session has ended");
+                }
+                if (ownerRun !== undefined && runGrantClosed(ownerRun)) {
+                  throw new SessionRefusal("ended-session", "the owning run's grant is closed");
+                }
+                const current = grantOfSession(issuer, requested, visible);
+                requirePlainChild(boxRequest, issuer);
+                requireHarnessBox(boxChoice, issuer);
+                if (
+                  stableJson(specsOf(current)) !== stableJson(specsOf(rules)) ||
+                  launch.boxed?.plan.rules.some((needed) => heldRule(api.rights(issuer), needed) === undefined)
+                ) {
+                  throw new SessionRefusal("grant-changed", "the caller grant changed while the session was forking");
+                }
+                const tokenParent =
+                  ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
+                    ? (restored?.parent ?? persistentGrantParentOf(issuer))
+                    : issuer;
+                childToken = tokenFor(childMark, current, tokenParent, fenced);
+                childServers = serversOf(
+                  visible.actions,
+                  childMark,
+                  childToken,
+                  fenced ? mcpTransportFor(childMark, tokenParent) : undefined,
+                );
+              } catch (error) {
+                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+                throw error;
+              }
 
               let persistedChild: { ref: SessionRef; id: NiwaSessionId; sessionId: SessionId } | undefined;
               const persistChild = (childSessionId: SessionId, at?: string) => {
