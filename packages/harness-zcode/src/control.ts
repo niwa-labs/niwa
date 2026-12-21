@@ -50,8 +50,6 @@ import type {
   AskOptions,
   DeliveryReceipt,
   Dispatch,
-  ForkOptions,
-  ForkResult,
   HarnessId,
   HarnessModel,
   LaunchCapabilities,
@@ -1703,7 +1701,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     return {};
   }
 
-  function rejectSystemAppend(ability: "start" | "resume" | "fork", value: string | undefined): void {
+  function rejectSystemAppend(ability: "start" | "resume", value: string | undefined): void {
     if (normalizeSystemAppend(value) !== undefined) {
       throw new Unsupported(harnessId, "control", ability, "ZCode does not support native systemAppend");
     }
@@ -2000,132 +1998,6 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         throw unavailable("resume", "the session already has a process or a launch");
       }
       await runResume(id, plan, true);
-    },
-
-    /**
-     * Forks an idle ZCode session via `session/fork` (the app-server client->server RPC;
-     * `appControl/forkSession` is a reverse server->client request).
-     *
-     * Runs `session/fork` inside a fresh ephemeral child-authorized `zcode app-server` process
-     * so the warm parent process is never disturbed and the parent's env/box/reverse authority
-     * is never exposed to the forked child. Confirms `session/close` returns `{ closed: true }`
-     * and terminates the ephemeral fork server before attaching the child in its own process
-     * with its full surface and workflow configuration.
-     */
-    async fork(id: SessionId, forkOptions?: ForkOptions): Promise<ForkResult> {
-      if (disposed) throw unavailable("fork", "the control side is disposed");
-      rejectSystemAppend("fork", forkOptions?.systemAppend);
-      const parent = requireSession(id, "fork");
-      if (parent.ended || parent.stopping) {
-        throw unavailable("fork", parent.failure ?? "the parent session process has ended");
-      }
-      if (parent.busy || parent.steer !== undefined) {
-        throw unavailable("fork", "cannot fork while a turn is running");
-      }
-      const model = forkOptions?.model ?? options.model;
-      const effort = forkOptions?.effort ?? rememberedEfforts.get(id.native) ?? options.effort;
-      const mode = forkOptions?.mode;
-      requireLaunch(harnessId, ZCODE_LAUNCH, { model, effort, mode });
-      if (model !== undefined && model !== "") parseModel(harnessId, model);
-      // Validate surface and workflow block before spawning any process or mutating ZCode state.
-      const surface = surfaceOf(forkOptions?.servers, forkOptions?.tools, forkOptions?.visible, options.mcp);
-      const workflow = dynamicWorkflowOf(forkOptions?.blocks);
-
-      const childCwd =
-        (home === undefined ? undefined : directoryOf(home, id.native)) ??
-        forkOptions?.cwd ??
-        parent.cwd ??
-        process.cwd();
-      const childLaunch: Launch = {
-        env: forkOptions?.env,
-        box: forkOptions?.box,
-        servers: forkOptions?.servers,
-        tools: forkOptions?.tools,
-        visible: forkOptions?.visible,
-        blocks: forkOptions?.blocks,
-      };
-
-      const forker = await spawnSession(childCwd, childLaunch);
-      forker.cwd = childCwd;
-      forker.reverse = forkOptions?.reverse;
-      forker.nativeId = id.native;
-      let childNativeId: string;
-      let reportedAt: string;
-      try {
-        const resumed = await call(forker, "session/resume", {
-          sessionId: id.native,
-          ...wire(childCwd),
-          ...surface,
-          ...workflow,
-        });
-        if (!resumed.ok) {
-          throw unavailable("fork", resumed.error ?? "the CLI did not resume the parent session in the fork server");
-        }
-        let targetMessageId = forkOptions?.at;
-        if (targetMessageId === undefined) {
-          const known = await transcript(forker);
-          const last = known.at(-1);
-          if (last === undefined) {
-            throw unavailable("fork", "cannot fork an empty session: no messages are persisted yet");
-          }
-          targetMessageId = last.info.messageId;
-        }
-        const forked = await call(forker, "session/fork", {
-          sessionId: id.native,
-          target: { kind: "message", messageId: targetMessageId },
-        });
-        if (!forked.ok) {
-          throw unavailable("fork", forked.error ?? "the CLI did not fork the session");
-        }
-        const result = asRecord(forked.result);
-        const parsedChildId = stringOf(result["forkedSessionId"]);
-        if (parsedChildId === undefined) {
-          throw unavailable("fork", "the CLI forked the session without naming the child");
-        }
-        if (parsedChildId === id.native) {
-          throw unavailable("fork", "the CLI did not create a distinct session id for the fork");
-        }
-        childNativeId = parsedChildId;
-        reportedAt = stringOf(result["targetMessageId"]) ?? targetMessageId;
-
-        // Require confirmed release of the child runtime before attaching a fresh process.
-        const closed = await call(forker, "session/close", { sessionId: childNativeId });
-        if (!closed.ok || asRecord(closed.result)["closed"] !== true) {
-          throw unavailable(
-            "fork",
-            closed.ok
-              ? "the CLI did not confirm releasing the forked child runtime before reattachment"
-              : (closed.error ?? "the CLI failed to release the forked child runtime before reattachment"),
-          );
-        }
-      } finally {
-        await stopSession(forker);
-      }
-
-      const childId = makeSessionId(harnessId, childNativeId);
-      await forkOptions?.named?.(childId);
-
-      const childResume: ResumeOptions = {
-        ...(forkOptions?.blocks === undefined ? {} : { blocks: forkOptions.blocks }),
-        ...(forkOptions?.mode === undefined ? {} : { mode: forkOptions.mode }),
-        ...(forkOptions?.effort === undefined ? {} : { effort: forkOptions.effort }),
-        ...(forkOptions?.model === undefined ? {} : { model: forkOptions.model }),
-        ...(childCwd === undefined ? {} : { cwd: childCwd }),
-        ...(forkOptions?.servers === undefined ? {} : { servers: forkOptions.servers }),
-        ...(forkOptions?.visible === undefined ? {} : { visible: forkOptions.visible }),
-        ...(forkOptions?.env === undefined ? {} : { env: forkOptions.env }),
-        ...(forkOptions?.tools === undefined ? {} : { tools: forkOptions.tools }),
-        ...(forkOptions?.context === undefined ? {} : { context: forkOptions.context }),
-        ...(forkOptions?.box === undefined ? {} : { box: forkOptions.box }),
-        ...(forkOptions?.posture === undefined ? {} : { posture: forkOptions.posture }),
-        ...(forkOptions?.reverse === undefined ? {} : { reverse: forkOptions.reverse }),
-      };
-      await runResume(childId, childResume, false);
-      return {
-        session: childId,
-        ...(mode === undefined ? {} : { mode }),
-        at: reportedAt,
-      };
     },
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {

@@ -580,7 +580,7 @@ describe("session.fork cross-package integration (real sessions + real harness a
     }
   });
 
-  test("zcode: forks via session/fork into independent OS process, routes separate sends, and cleans up post-named resume failure", async () => {
+  test("zcode: declares fork unsupported, refuses session.fork with no extra RPC/process/record, and leaves parent usable", async () => {
     const dir = await tempDir("niwa-fork-zcode");
     const home = await tempHome();
     const zcodeHome = join(dir, "zcode-home");
@@ -599,7 +599,7 @@ describe("session.fork cross-package integration (real sessions + real harness a
     await host.serve();
     try {
       const overview = await host.call(sessionOverview, {});
-      expect(overview.harnesses.find((h) => h.name === "zcode-int")?.control?.fork).toBe(true);
+      expect(overview.harnesses.find((h) => h.name === "zcode-int")?.control?.fork).toBeUndefined();
 
       const started = await host.call(sessionStart, {
         harness: "zcode-int",
@@ -608,116 +608,36 @@ describe("session.fork cross-package integration (real sessions + real harness a
       });
       await waitForTurnEnded(host, started.ref, 1);
 
-      const forked = await host.call(sessionFork, { session: started.session });
-      expect(forked.session).not.toBe(started.session);
-      expect(forked.parent).toBe(started.session);
-      expect(forked.parentRef).toBe(started.ref);
-      expect(forked.mode).toBe("auto");
+      const spawnsBefore = (await readJsonl(dir, "spawns.log")).length;
+      const reqsBefore = (await readJsonl(dir, "requests.log")).length;
+      const startedBefore = (await host.records.read({ types: [SessionStarted] })).length;
 
-      const spawns = await readJsonl(dir, "spawns.log");
-      expect(spawns).toHaveLength(3);
-      const parentPid = spawns[0]?.["pid"] as number;
-      const forkerPid = spawns[1]?.["pid"] as number;
-      const childPid = spawns[2]?.["pid"] as number;
-      expect(new Set([parentPid, forkerPid, childPid]).size).toBe(3);
-      expect(spawns[0]?.["token"]).toBeTruthy();
-      expect(spawns[1]?.["token"]).toBeTruthy();
-      expect(spawns[2]?.["token"]).toBeTruthy();
-      expect(spawns[1]?.["token"]).not.toBe(spawns[0]?.["token"]);
-      expect(spawns[2]?.["token"]).not.toBe(spawns[0]?.["token"]);
-      await waitExited(forkerPid);
+      // Calling session.fork refuses cleanly as Unsupported with zero extra process, RPC, or record.
+      await expect(host.call(sessionFork, { session: started.session })).rejects.toThrow(
+        'does not support control.fork',
+      );
 
-      // Independent parent and child sends go to their own OS processes.
-      await host.call(sessionSend, { session: started.session, message: "parent-next" });
-      await host.call(sessionSend, { session: forked.session, message: "child-next" });
+      const spawnsAfter = await readJsonl(dir, "spawns.log");
+      const reqsAfter = await readJsonl(dir, "requests.log");
+      expect(spawnsAfter.length).toBe(spawnsBefore);
+      expect(reqsAfter.length).toBe(reqsBefore);
+      expect(reqsAfter.some((r) => r["method"] === "session/fork")).toBe(false);
+      expect(reqsAfter.some((r) => r["method"] === "session/close")).toBe(false);
+      expect((await host.records.read({ types: [SessionForked] })).length).toBe(0);
+      expect((await host.records.read({ types: [SessionStarted] })).length).toBe(startedBefore);
+      expect((await host.records.read({ types: [SessionEnded] })).length).toBe(0);
+
+      // Parent remains warm, idle, and able to accept and complete a subsequent turn.
+      await host.call(sessionSend, { session: started.session, message: "parent-still-usable" });
       await waitForTurnEnded(host, started.ref, 2);
-      await waitForTurnEnded(host, forked.ref, 1);
-
-      const reqs = await readJsonl(dir, "requests.log");
-      expect(reqs.some((r) => r["pid"] === parentPid && r["method"] === "session/fork")).toBe(false);
-      expect(reqs.some((r) => r["pid"] === parentPid && r["method"] === "session/close")).toBe(false);
-      expect(reqs.some((r) => r["pid"] === forkerPid && r["method"] === "session/fork")).toBe(true);
+      const finalReqs = await readJsonl(dir, "requests.log");
       expect(
-        reqs.some(
+        finalReqs.some(
           (r) =>
-            r["pid"] === forkerPid &&
-            r["method"] === "session/close" &&
-            (r["params"] as { sessionId?: string }).sessionId === sessionOf(forked.ref).native,
-        ),
-      ).toBe(true);
-      expect(
-        reqs.some(
-          (r) =>
-            r["pid"] === childPid &&
-            r["method"] === "session/resume" &&
-            (r["params"] as { sessionId?: string }).sessionId === sessionOf(forked.ref).native,
-        ),
-      ).toBe(true);
-      expect(
-        reqs.some(
-          (r) =>
-            r["pid"] === parentPid &&
             r["method"] === "session/send" &&
-            (r["params"] as { content?: string }).content === "parent-next",
+            (r["params"] as { content?: string }).content === "parent-still-usable",
         ),
       ).toBe(true);
-      expect(
-        reqs.some(
-          (r) =>
-            r["pid"] === childPid &&
-            r["method"] === "session/send" &&
-            (r["params"] as { content?: string }).content === "child-next",
-        ),
-      ).toBe(true);
-
-      // Post-named failure: session/fork succeeds, then child session/resume fails -> child is ended in journal, processes exited, and parent stays live.
-      const beforeResumeFail = (await readJsonl(dir, "spawns.log")).length;
-      await writeFile(join(dir, "fault.json"), JSON.stringify({ resumeError: "resume denied" }));
-      await expect(host.call(sessionFork, { session: started.session })).rejects.toThrow("resume denied");
-      await rm(join(dir, "fault.json"), { force: true });
-      const afterResumeFail = await readJsonl(dir, "spawns.log");
-      expect(afterResumeFail.length).toBe(beforeResumeFail + 2);
-      await waitExited(afterResumeFail.at(-2)?.["pid"] as number);
-      await waitExited(afterResumeFail.at(-1)?.["pid"] as number);
-
-      const forkedRows = await host.records.read({ types: [SessionForked] });
-      expect(forkedRows).toHaveLength(2);
-      const failedRef = SessionForked.schema.parse(
-        forkedRows.find((r) => SessionForked.schema.parse(r.data).session !== forked.ref)!.data,
-      ).session;
-      const endedRows = await host.records.read({ types: [SessionEnded] });
-      expect(endedRows.some((r) => SessionEnded.schema.parse(r.data).session === failedRef)).toBe(true);
-
-      // Unknown fork target messageId rejected cleanly and forker exits.
-      const beforeUnknown = (await readJsonl(dir, "spawns.log")).length;
-      await expect(host.call(sessionFork, { session: started.session, at: "msg_unknown_999" })).rejects.toThrow("not found");
-      const afterUnknown = await readJsonl(dir, "spawns.log");
-      expect(afterUnknown.length).toBe(beforeUnknown + 1);
-      await waitExited(afterUnknown.at(-1)?.["pid"] as number);
-
-      // Unconfirmed session/close refuses attachment and exits forker.
-      const beforeCloseFalse = (await readJsonl(dir, "spawns.log")).length;
-      await writeFile(join(dir, "fault.json"), JSON.stringify({ closeFalse: true }));
-      await expect(host.call(sessionFork, { session: started.session })).rejects.toThrow("did not confirm releasing");
-      await rm(join(dir, "fault.json"), { force: true });
-      const afterCloseFalse = await readJsonl(dir, "spawns.log");
-      expect(afterCloseFalse.length).toBe(beforeCloseFalse + 1);
-      await waitExited(afterCloseFalse.at(-1)?.["pid"] as number);
-
-      // Pre-named failure: session/fork fails -> no new SessionForked, forker exits, parent stays live.
-      const beforeForkErr = (await readJsonl(dir, "spawns.log")).length;
-      await writeFile(join(dir, "fault.json"), JSON.stringify({ forkError: "cannot fork" }));
-      await expect(host.call(sessionFork, { session: started.session })).rejects.toThrow("cannot fork");
-      await rm(join(dir, "fault.json"), { force: true });
-      const afterForkErr = await readJsonl(dir, "spawns.log");
-      expect(afterForkErr.length).toBe(beforeForkErr + 1);
-      await waitExited(afterForkErr.at(-1)?.["pid"] as number);
-      expect((await host.records.read({ types: [SessionForked] })).length).toBe(2);
-
-      // Ending child leaves parent warm and able to accept sends.
-      await host.call(sessionEnd, { session: forked.session, reason: "done" });
-      await host.call(sessionSend, { session: started.session, message: "parent-after-child-end" });
-      await waitForTurnEnded(host, started.ref, 3);
     } finally {
       await host.close();
       await rm(dir, { recursive: true, force: true });
