@@ -306,6 +306,24 @@ export const SessionCompacted = record(
   }),
 );
 
+/**
+ * A session was forked into a new independent child session.
+ * The parent session remains live and unchanged.
+ */
+export const SessionForked = record(
+  "session.forked",
+  z.object({
+    /** The parent session that was forked. */
+    parent: SessionRefSchema,
+    /** The new independent child session. */
+    session: SessionRefSchema,
+    /** The niwa id issued for the child session. */
+    id: NiwaSessionIdSchema,
+    /** The native boundary forked from, when specified or reported. */
+    at: z.string().optional(),
+  }),
+);
+
 /** The session ended: it will not work again. */
 export const SessionEnded = record(
   "session.ended",
@@ -820,6 +838,7 @@ export const SESSION_TYPES = [
   SessionMcpStatus,
   SessionUnknownVariant,
   SessionCompacted,
+  SessionForked,
   SessionGoal,
   SessionDetached,
   SessionEnded,

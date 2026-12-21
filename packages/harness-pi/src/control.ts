@@ -78,6 +78,8 @@ import type {
   AskOptions,
   CompactOptions,
   CompactResult,
+  ForkOptions,
+  ForkResult,
   CompactionTrigger,
   DeliveryReceipt,
   HarnessId,
@@ -163,7 +165,7 @@ function unliteralToolName(name: string): string | undefined {
  */
 export function piToolFlags(
   harness: HarnessId,
-  ability: "start" | "resume",
+  ability: "start" | "resume" | "fork",
   allow: readonly string[],
   served: readonly string[] = [],
 ): string[] {
@@ -190,7 +192,7 @@ export function piToolFlags(
  */
 export function piToolsModeFlags(
   harness: HarnessId,
-  ability: "start" | "resume",
+  ability: "start" | "resume" | "fork",
   tools: ToolsMode | undefined,
   servers: readonly McpServerSpec[] = [],
   options?: { readonly codemode?: boolean },
@@ -221,7 +223,7 @@ function unliteralExcludeToolName(name: string): string | undefined {
 /** pi's `--exclude-tools` flags for individually disabled tools, refusing wildcard patterns. */
 export function piExcludeToolFlags(
   harness: HarnessId,
-  ability: "start" | "resume",
+  ability: "start" | "resume" | "fork",
   disabledTools: readonly string[] = [],
 ): string[] {
   const unique: string[] = [];
@@ -245,7 +247,7 @@ export function piExcludeToolFlags(
  * existing filesystem path relative to `cwd`. Guard against accidental file reads by adding a
  * trailing newline when `text` collides with a path on disk; normal text passes through verbatim.
  */
-function piSystemAppendArg(harness: HarnessId, ability: "start" | "resume", cwd: string, text: string): string {
+function piSystemAppendArg(harness: HarnessId, ability: "start" | "resume" | "fork", cwd: string, text: string): string {
   if (!existsSync(resolve(cwd, text))) return text;
   const literal = `${text}\n`;
   if (!existsSync(resolve(cwd, literal))) return literal;
@@ -278,7 +280,7 @@ function unliteralServer(server: McpServerSpec): string | undefined {
 }
 
 /** The refusal of a set of servers pi would not read as niwa wrote them, or nothing. */
-function refuseServers(harness: HarnessId, ability: "start" | "resume", servers: readonly McpServerSpec[]): void {
+function refuseServers(harness: HarnessId, ability: "start" | "resume" | "fork", servers: readonly McpServerSpec[]): void {
   const seen = new Map<string, string>();
   for (const server of servers) {
     const why = unliteralServer(server);
@@ -313,6 +315,7 @@ export const PI_CONTROL_CAPABILITIES = {
   send: true,
   interrupt: true,
   compact: true,
+  fork: true,
   ask: true,
   structuredOutput: false,
 } as const;
@@ -1294,6 +1297,167 @@ export class PiControl implements PiSessionControl {
     });
   }
 
+  /**
+   * Forks an idle pi session into a new independent warm child session without replacing or
+   * disturbing the parent's live process.
+   *
+   * Pi's RPC `clone` (branch at current leafId) and `fork` (branch before a user-message entryId)
+   * replace the active session inside the process that receives them. Spawning a separate pi
+   * process opened on the parent's saved session file keeps the parent untouched and gives the
+   * child its own process, authority, MCP servers, and event stream.
+   */
+  async fork(id: SessionId, options?: ForkOptions): Promise<ForkResult> {
+    this.#requireOpen("fork");
+    this.#refuseSeen("fork", options?.visible, options?.servers);
+    const parent = this.#require(id, "fork");
+    if (parent.ended || parent.stopping) {
+      throw new Unavailable(this.#harness, "control", "fork", this.#deathReason(parent));
+    }
+    if (parent.busy || parent.starting !== undefined || parent.queue.length > 0) {
+      throw new Unavailable(
+        this.#harness,
+        "control",
+        "fork",
+        "cannot fork while a turn is running or queued",
+      );
+    }
+    const mode = modeOf(options?.mode, this.#options.mode, PI_LAUNCH);
+    const effort = options?.effort ?? this.#efforts.get(id.native);
+    const model = options?.model ?? this.#options.model;
+    requireLaunch(this.#harness, PI_LAUNCH, { model, effort, mode });
+    const tools = options?.tools ?? this.#tools.get(id.native);
+    const disabledTools =
+      options?.visible !== undefined ? options.visible.disabledTools : (this.#disabledTools.get(id.native) ?? []);
+    const requestedBlock = piBlockOf(options?.blocks);
+    const codemode = requestedBlock?.codemode ?? this.#codemodes.get(id.native) ?? this.#codemode;
+    const toolFlags = [
+      ...piToolsModeFlags(this.#harness, "fork", tools, options?.servers, { codemode }),
+      ...piExcludeToolFlags(this.#harness, "fork", disabledTools),
+    ];
+    const cwd = resolve(options?.cwd ?? parent.cwd ?? this.#cwds.get(id.native) ?? this.#options.cwd ?? process.cwd());
+    const systemAppend =
+      options?.systemAppend !== undefined
+        ? normalizeSystemAppend(options.systemAppend)
+        : this.#systemAppends.get(id.native);
+    const systemAppendArg =
+      systemAppend === undefined ? undefined : piSystemAppendArg(this.#harness, "fork", cwd, systemAppend);
+
+    const remembered = parent.sessionFile ?? this.#files.get(id.native);
+    const parentFile =
+      remembered !== undefined && (await stat(remembered).then(() => true, () => false))
+        ? remembered
+        : await this.#findFile(id.native, parent.cwd);
+    if (parentFile === undefined) {
+      throw new Unavailable(
+        this.#harness,
+        "control",
+        "fork",
+        `the session "${id.native}" has no file to fork from: pi writes one only after a turn has run`,
+      );
+    }
+
+    const child = await this.#spawn(
+      cwd,
+      parentFile,
+      "fork",
+      options?.model,
+      effort,
+      toolFlags,
+      systemAppend,
+      systemAppendArg,
+      codemode,
+      options ?? {},
+    );
+    try {
+      if (child.nativeId !== id.native) {
+        throw new Unavailable(
+          this.#harness,
+          "control",
+          "fork",
+          `pi opened the session "${child.nativeId}", not the session "${id.native}" to fork`,
+        );
+      }
+      const entryId = options?.at;
+      if (entryId !== undefined) {
+        const response = await this.#call(child, "fork", { entryId });
+        if (response.command !== "fork") {
+          throw new Unavailable(
+            this.#harness,
+            "control",
+            "fork",
+            `pi answered "${response.command}" to the command "fork"`,
+          );
+        }
+        if (response.data.cancelled) {
+          throw new Unavailable(this.#harness, "control", "fork", "pi cancelled the fork");
+        }
+      } else {
+        const response = await this.#call(child, "clone");
+        if (response.command !== "clone") {
+          throw new Unavailable(
+            this.#harness,
+            "control",
+            "fork",
+            `pi answered "${response.command}" to the command "clone"`,
+          );
+        }
+        if (response.data.cancelled) {
+          throw new Unavailable(this.#harness, "control", "fork", "pi cancelled the clone");
+        }
+      }
+      const nextState = await this.#state(child);
+      const childNativeId = nextState.sessionId;
+      if (childNativeId.length === 0) {
+        throw new Unavailable(this.#harness, "control", "fork", "pi did not name the forked session");
+      }
+      if (childNativeId === id.native) {
+        throw new Unavailable(
+          this.#harness,
+          "control",
+          "fork",
+          "pi did not create a distinct session id for the fork",
+        );
+      }
+      child.nativeId = childNativeId;
+      const running = runningModel(nextState);
+      if (running !== undefined) {
+        child.currentModel = running;
+        child.emit({ kind: "model", model: running });
+      }
+      if (nextState.model?.contextWindow !== undefined && nextState.model.contextWindow > 0) {
+        child.contextWindow = Math.round(nextState.model.contextWindow);
+      }
+      child.sessionFile = nextState.sessionFile ?? null;
+      if (child.sessionFile !== null) this.#files.set(childNativeId, child.sessionFile);
+      await this.#publish(child, "fork");
+      this.#rememberLaunch(childNativeId, {
+        cwd,
+        effort,
+        tools,
+        disabledTools,
+        systemAppend,
+        codemode,
+      });
+      const childId = makeSessionId(this.#harness, childNativeId);
+      try {
+        await options?.named?.(childId);
+      } catch (error) {
+        this.#unpublish(child);
+        await this.#stopSession(child);
+        throw error;
+      }
+      return {
+        session: childId,
+        mode,
+        ...(entryId === undefined ? {} : { at: entryId }),
+      };
+    } catch (error) {
+      this.#unpublish(child);
+      await this.#stopSession(child);
+      throw error;
+    }
+  }
+
   async ask<T>(_id: SessionId, _options: AskOptions<T>): Promise<AskAnswer<T>> {
     throw new Unsupported(
       this.#harness,
@@ -1389,7 +1553,7 @@ export class PiControl implements PiSessionControl {
   // -- the owner ------------------------------------------------------------
 
   /** A disposed side starts and opens nothing. */
-  #requireOpen(ability: "start" | "resume" | "compact"): void {
+  #requireOpen(ability: "start" | "resume" | "compact" | "fork"): void {
     if (this.#disposed) {
       throw new Unavailable(this.#harness, "control", ability, "the control side is disposed");
     }
@@ -1417,7 +1581,7 @@ export class PiControl implements PiSessionControl {
    * Makes a process the holder of the id pi named for it. A process that was started is held only
    * once its id is known to be the right one, and never in the place of another that is alive.
    */
-  async #publish(session: LiveSession, ability: "start" | "resume"): Promise<void> {
+  async #publish(session: LiveSession, ability: "start" | "resume" | "fork"): Promise<void> {
     const holder = this.#sessions.get(session.nativeId);
     const refusal =
       this.#disposed
@@ -1480,7 +1644,7 @@ export class PiControl implements PiSessionControl {
   #spawn(
     cwd: string,
     file: string | undefined,
-    ability: "start" | "resume",
+    ability: "start" | "resume" | "fork",
     model: string | undefined,
     effort: string | undefined,
     toolFlags: readonly string[],
@@ -1507,7 +1671,7 @@ export class PiControl implements PiSessionControl {
   async #launchProcess(
     cwd: string,
     args: readonly string[],
-    ability: "start" | "resume" | "listModels",
+    ability: "start" | "resume" | "fork" | "listModels",
     systemAppend: string | undefined,
     codemode: boolean,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
@@ -1550,7 +1714,7 @@ export class PiControl implements PiSessionControl {
   async #launch(
     cwd: string,
     file: string | undefined,
-    ability: "start" | "resume",
+    ability: "start" | "resume" | "fork",
     model: string | undefined,
     effort: string | undefined,
     toolFlags: readonly string[],
@@ -1582,7 +1746,7 @@ export class PiControl implements PiSessionControl {
       }
       session.nativeId = native;
       const running = runningModel(state);
-      if (running !== undefined) {
+      if (ability !== "fork" && running !== undefined) {
         session.currentModel = running;
         session.emit({ kind: "model", model: running });
       }
@@ -1591,11 +1755,13 @@ export class PiControl implements PiSessionControl {
       }
       session.sessionFile = state.sessionFile ?? null;
       // The file is remembered, so the session can be opened again by it.
-      if (session.sessionFile !== null) this.#files.set(native, session.sessionFile);
+      if (ability !== "fork" && session.sessionFile !== null) this.#files.set(native, session.sessionFile);
       // The dialogs pi asked before it named the session can be handed over now.
       const early = session.early;
       session.early = [];
-      for (const dialog of early) this.#answerDialog(session, dialog);
+      if (ability !== "fork") {
+        for (const dialog of early) this.#answerDialog(session, dialog);
+      }
       return session;
     } catch (error) {
       // pi refused to start, and it says why on stderr. The reason is part of the error.
@@ -2162,7 +2328,7 @@ export class PiControl implements PiSessionControl {
    * otherwise than niwa wrote it would give the session other tools than it was promised.
    */
   #refuseSeen(
-    ability: "start" | "resume",
+    ability: "start" | "resume" | "fork",
     visible: VisibleActions | undefined,
     servers: readonly McpServerSpec[] | undefined,
   ): void {

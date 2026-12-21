@@ -691,6 +691,8 @@ export type {
   CompactOptions,
   CompactResult,
   CompactionTrigger,
+  ForkOptions,
+  ForkResult,
   ContextChannels,
   ContextMode,
   DelegationControl,

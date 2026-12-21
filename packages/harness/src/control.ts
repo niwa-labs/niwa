@@ -462,6 +462,60 @@ export interface CompactResult {
   readonly tokensAfter?: number;
 }
 
+/**
+ * Options for forking an existing session into a new independent warm child session.
+ * The parent session remains live and unchanged.
+ */
+export interface ForkOptions {
+  /** Host-authorized append for the child launch when the harness supports it. */
+  readonly systemAppend?: string;
+  /** Options block for the child launch, when overriding or preserving the parent's block. */
+  readonly blocks?: OptionBlocks;
+  /** Working mode for the child launch; defaults to the parent's mode. */
+  readonly mode?: SessionMode;
+  /** Reasoning effort for the child launch; defaults to the parent's effort. */
+  readonly effort?: string;
+  /** Model for the child launch; defaults to the parent's model. */
+  readonly model?: ModelName;
+  /** Working directory for the child launch; defaults to the parent's directory. */
+  readonly cwd?: string;
+  /** MCP servers given to the child session. */
+  readonly servers?: readonly McpServerSpec[];
+  /** Visible actions / disabled tools for the child session. */
+  readonly visible?: VisibleActions;
+  /** Environment for the child session's own process (including its own session token). */
+  readonly env?: Readonly<Record<string, string>>;
+  /** Tool mode for the child session. */
+  readonly tools?: ToolsMode;
+  /** Context mode for the child session. */
+  readonly context?: ContextMode;
+  /** Sandbox box request for the child session's own process. */
+  readonly box?: BoxRequest;
+  /** Sandbox posture for the child session's own process. */
+  readonly posture?: Posture;
+  /** Reverse request handler for the child session. */
+  readonly reverse?: ReverseHandler;
+  /**
+   * Optional native boundary to fork from (e.g. a pi user-message entry id to fork before,
+   * a zcode message id, or a codex turn id to fork through). Omit to fork at the current head.
+   */
+  readonly at?: string;
+  /**
+   * Called once the harness names the forked child session, so the caller can persist
+   * its identity and bind authority before the child is finalized.
+   */
+  readonly named?: (session: SessionId) => Promise<void> | void;
+}
+
+/** Outcome of a native session fork: an independent warm child session. */
+export interface ForkResult {
+  readonly session: SessionId;
+  /** The working mode the child session was given, when known. */
+  readonly mode?: SessionMode;
+  /** The native boundary actually forked from, when specified or reported. */
+  readonly at?: string;
+}
+
 /** An operation the harness cannot do is refused by name, never emulated (capabilities.ts). */
 export interface SessionControl {
   /** Instruction channels this adapter can install and the point at which it can name a session. */
@@ -508,6 +562,12 @@ export interface SessionControl {
    * Refuses if a turn is running or the harness does not support manual compaction.
    */
   compact?(id: SessionId, options?: CompactOptions): Promise<CompactResult>;
+
+  /**
+   * Forks an idle session into a new independent warm child session when the harness supports it.
+   * Leaves the parent session live and unchanged.
+   */
+  fork?(id: SessionId, options?: ForkOptions): Promise<ForkResult>;
 
   /**
    * Asks a session and returns a value that passed the schema.
