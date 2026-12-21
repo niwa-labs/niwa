@@ -7404,8 +7404,14 @@ ${message}`,
               }
               const restored = lastLaunchOf(parentRef);
               const ownerRun = ownerRunOf(parentRef);
-              const issuer = issuerForAttach(parentRef, ctx.caller, restored);
-              const { visible, rules } = narrowRequestedForIssuer(
+              if (ownerRun !== undefined && runGrantClosed(ownerRun)) {
+                throw new SessionRefusal("ended-session", "the owning run's grant is closed");
+              }
+              // Never substitute the owning run for an invoking session/client caller:
+              // the child's authority is capped by both the parent and the caller.
+              const issuer =
+                ctx.caller.kind === "handler" ? (restored?.parent ?? ctx.caller) : ctx.caller;
+              const { requested, visible, rules } = narrowRequestedForIssuer(
                 issuer,
                 parentId.harness,
                 restored,
@@ -7476,19 +7482,44 @@ ${message}`,
                 });
               launch = withPreparedBox(launch, contextPlan) ?? launch;
 
-              const tokenParent =
-                ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
-                  ? (restored?.parent ?? persistentGrantParentOf(issuer))
-                  : issuer;
-              const childToken = tokenFor(childMark, rules, tokenParent, fenced);
-              const childServers = serversOf(
-                visible.actions,
-                childMark,
-                childToken,
-                fenced ? mcpTransportFor(childMark, tokenParent) : undefined,
-              );
+              // Reserve a warm slot for the new child process; `releaseParent` keeps parent protected.
+              await pool.makeRoom(parentId.harness);
 
-              await pool.makeRoom(parentId.harness, parentRef);
+              // Revalidate caller and grant authority after async launch/environment/pool prep.
+              let childToken: Token;
+              let childServers: readonly McpServerSpec[] | undefined;
+              try {
+                checkActiveControl(parentRef, ctx.caller);
+                if (ended(parentRef)) {
+                  throw new SessionRefusal("ended-session", "the session has ended");
+                }
+                if (ownerRun !== undefined && runGrantClosed(ownerRun)) {
+                  throw new SessionRefusal("ended-session", "the owning run's grant is closed");
+                }
+                const current = grantOfSession(issuer, requested, visible);
+                requirePlainChild(boxRequest, issuer);
+                requireHarnessBox(boxChoice, issuer);
+                if (
+                  stableJson(specsOf(current)) !== stableJson(specsOf(rules)) ||
+                  launch.boxed?.plan.rules.some((needed) => heldRule(api.rights(issuer), needed) === undefined)
+                ) {
+                  throw new SessionRefusal("grant-changed", "the caller grant changed while the session was forking");
+                }
+                const tokenParent =
+                  ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
+                    ? (restored?.parent ?? persistentGrantParentOf(issuer))
+                    : issuer;
+                childToken = tokenFor(childMark, current, tokenParent, fenced);
+                childServers = serversOf(
+                  visible.actions,
+                  childMark,
+                  childToken,
+                  fenced ? mcpTransportFor(childMark, tokenParent) : undefined,
+                );
+              } catch (error) {
+                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+                throw error;
+              }
 
               let persistedChild: { ref: SessionRef; id: NiwaSessionId; sessionId: SessionId } | undefined;
               const persistChild = (childSessionId: SessionId, at?: string) => {

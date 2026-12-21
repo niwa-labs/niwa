@@ -11,8 +11,9 @@ import { ZCODE_CAPABILITIES, zcodeSides } from "../src/index.ts";
 
 /**
  * Stand-in for `zcode app-server --stdio` implementing the verified `session/fork` RPC semantics:
- * - `session/fork` runs on the parent process, copies messages into a new session id, and initializes it.
- * - `session/close` releases the child runtime from the parent process without deleting persistence.
+ * - `session/fork` runs on the ephemeral child-authorized fork server, rejects missing/unknown `target.messageId`,
+ *   copies messages into a new session id, and initializes it.
+ * - `session/close` releases the child runtime from the fork server without deleting persistence.
  * - `session/resume` opens the persisted child session in its own independent process.
  */
 const FAKE_ZCODE = `#!/usr/bin/env bun
@@ -90,10 +91,18 @@ process.stdin.on("data", (chunk) => {
       }
       const parent = db.sessions[req.params.sessionId];
       if (!parent) { send({ id: req.id, error: { code: -32000, message: "missing parent" } }); continue; }
-      const childId = fault.sameId ? req.params.sessionId : req.params.sessionId + "_fork_" + String(++db.seq);
       const targetMsg = req.params.target?.messageId;
-      const idx = targetMsg ? parent.messages.findIndex((m) => m.info.messageId === targetMsg) : parent.messages.length - 1;
-      const copied = (idx >= 0 ? parent.messages.slice(0, idx + 1) : parent.messages).map((m) => ({
+      if (!targetMsg) {
+        send({ id: req.id, error: { code: -32000, message: "missing fork target messageId" } });
+        continue;
+      }
+      const idx = parent.messages.findIndex((m) => m.info.messageId === targetMsg);
+      if (idx < 0) {
+        send({ id: req.id, error: { code: -32000, message: "Fork target message not found in session store: " + targetMsg } });
+        continue;
+      }
+      const childId = fault.sameId ? req.params.sessionId : req.params.sessionId + "_fork_" + String(++db.seq);
+      const copied = parent.messages.slice(0, idx + 1).map((m) => ({
         ...m,
         info: { ...m.info, sessionId: childId },
       }));
@@ -110,6 +119,15 @@ process.stdin.on("data", (chunk) => {
         },
       });
     } else if (req.method === "session/close") {
+      const fault = readFault();
+      if (fault.closeError) {
+        send({ id: req.id, error: { code: -32000, message: fault.closeError } });
+        continue;
+      }
+      if (fault.closeFalse) {
+        send({ id: req.id, result: { closed: false } });
+        continue;
+      }
       // Detach runtime only; preserve persisted session in db.sessions.
       const s = db.sessions[req.params.sessionId];
       if (s) s.active = false;
@@ -127,6 +145,23 @@ process.stdin.on("data", (chunk) => {
   }
 });
 `;
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const waitExited = async (pid: number): Promise<void> => {
+  const deadline = Date.now() + 3_000;
+  while (isAlive(pid)) {
+    if (Date.now() > deadline) throw new Error(`process ${String(pid)} did not exit`);
+    await Bun.sleep(15);
+  }
+};
 
 let dir = "";
 let bin = "";
@@ -168,7 +203,7 @@ test("zcode declares fork capability", () => {
   expect(ZCODE_CAPABILITIES.control.fork).toEqual({ supported: true, status: "admitted" });
 });
 
-test("zcode fork calls session/fork, detaches child from parent process, and resumes child in its own OS process", async () => {
+test("zcode fork uses a fresh child-authorized fork server, confirms close, stops forker, and leaves parent untouched", async () => {
   const c = zcodeControl({ harness: "zcode-fork", binary: bin, stopGraceMs: 200 });
   controls.push(c);
 
@@ -189,18 +224,27 @@ test("zcode fork calls session/fork, detaches child from parent process, and res
   expect(named).toEqual([forked.session.native]);
 
   const spawns = await readJsonl("spawns.log");
-  expect(spawns).toHaveLength(2);
+  expect(spawns).toHaveLength(3);
+  const parentPid = spawns[0]?.["pid"] as number;
+  const forkerPid = spawns[1]?.["pid"] as number;
+  const childPid = spawns[2]?.["pid"] as number;
   expect(spawns[0]).toMatchObject({ token: "parent-tok" });
   expect(spawns[1]).toMatchObject({ token: "child-tok" });
-  expect(spawns[1]?.["pid"]).not.toBe(spawns[0]?.["pid"]);
+  expect(spawns[2]).toMatchObject({ token: "child-tok" });
+  expect(new Set([parentPid, forkerPid, childPid]).size).toBe(3);
+
+  // Ephemeral fork server exited before returning.
+  await waitExited(forkerPid);
 
   const reqs = await readJsonl("requests.log");
-  const parentPid = spawns[0]?.["pid"];
-  const childPid = spawns[1]?.["pid"];
+  // Warm parent process never received session/fork or session/close.
+  expect(reqs.some((r) => r["pid"] === parentPid && r["method"] === "session/fork")).toBe(false);
+  expect(reqs.some((r) => r["pid"] === parentPid && r["method"] === "session/close")).toBe(false);
+  // Ephemeral child-authorized fork server resumed parent, forked at target message, and closed child.
   expect(
     reqs.some(
       (r) =>
-        r["pid"] === parentPid &&
+        r["pid"] === forkerPid &&
         r["method"] === "session/fork" &&
         (r["params"] as { sessionId: string; target: { kind: string; messageId: string } }).target.kind === "message" &&
         (r["params"] as { target: { messageId: string } }).target.messageId === "msg_a_2",
@@ -209,11 +253,12 @@ test("zcode fork calls session/fork, detaches child from parent process, and res
   expect(
     reqs.some(
       (r) =>
-        r["pid"] === parentPid &&
+        r["pid"] === forkerPid &&
         r["method"] === "session/close" &&
         (r["params"] as { sessionId: string }).sessionId === forked.session.native,
     ),
   ).toBe(true);
+  // Final child process resumed the persisted child independently.
   expect(
     reqs.some(
       (r) =>
@@ -223,23 +268,48 @@ test("zcode fork calls session/fork, detaches child from parent process, and res
     ),
   ).toBe(true);
 
-  // Closing child leaves parent warm and idle; closing parent leaves child independent.
+  // Closing child leaves parent warm and idle.
   await c.close!(forked.session);
   expect(await c.state(forked.session)).toBe("unknown");
   expect(await c.state(started.session)).toBe("idle");
 });
 
-test("zcode fork refuses empty session, systemAppend, server errors, and same-id responses", async () => {
+test("zcode fork refuses empty session, unknown target, unconfirmed close, server errors, same-id, and exits failed forker", async () => {
   const c = zcodeControl({ harness: "zcode-fork", binary: bin, stopGraceMs: 200 });
   controls.push(c);
 
   const empty = await c.start({ prompt: promptFromText(""), cwd: dir });
   await expect(c.fork!(empty.session)).rejects.toThrow("no messages");
+  const spawnsAfterEmpty = await readJsonl("spawns.log");
+  await waitExited(spawnsAfterEmpty.at(-1)?.["pid"] as number);
 
   await expect(c.fork!(empty.session, { systemAppend: "nope" })).rejects.toBeInstanceOf(Unsupported);
 
   await c.send(empty.session, "seed");
   await waitIdle(c, empty.session);
+
+  // Unknown target messageId rejected cleanly and forker exits.
+  const beforeUnknown = (await readJsonl("spawns.log")).length;
+  await expect(c.fork!(empty.session, { at: "msg_missing_999" })).rejects.toThrow("not found");
+  const afterUnknown = await readJsonl("spawns.log");
+  expect(afterUnknown.length).toBe(beforeUnknown + 1);
+  await waitExited(afterUnknown.at(-1)?.["pid"] as number);
+
+  // Unconfirmed session/close ({ closed: false }) refuses attachment and exits forker.
+  await writeFile(join(dir, "fault.json"), JSON.stringify({ closeFalse: true }));
+  const beforeCloseFalse = (await readJsonl("spawns.log")).length;
+  await expect(c.fork!(empty.session)).rejects.toThrow("did not confirm releasing");
+  const afterCloseFalse = await readJsonl("spawns.log");
+  expect(afterCloseFalse.length).toBe(beforeCloseFalse + 1);
+  await waitExited(afterCloseFalse.at(-1)?.["pid"] as number);
+
+  // session/close error refuses attachment and exits forker.
+  await writeFile(join(dir, "fault.json"), JSON.stringify({ closeError: "close busy" }));
+  const beforeCloseErr = (await readJsonl("spawns.log")).length;
+  await expect(c.fork!(empty.session)).rejects.toThrow("close busy");
+  const afterCloseErr = await readJsonl("spawns.log");
+  expect(afterCloseErr.length).toBe(beforeCloseErr + 1);
+  await waitExited(afterCloseErr.at(-1)?.["pid"] as number);
 
   await writeFile(join(dir, "fault.json"), JSON.stringify({ error: "No workspace checkpoint is available yet." }));
   await expect(c.fork!(empty.session)).rejects.toBeInstanceOf(Unavailable);
