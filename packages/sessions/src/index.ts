@@ -84,6 +84,7 @@ import {
   InputNotSent,
   InputPossiblySent,
   NoOptions,
+  Unavailable,
   Unsupported,
   failureStderr,
   blocksOf,
@@ -240,6 +241,7 @@ import {
   SessionBoxManifest,
   SessionCompacted,
   SessionDetached,
+  SessionForked,
   SessionGoal,
   SessionInputSending,
   SessionInputSettled,
@@ -330,6 +332,7 @@ import {
   ToolDeltaRoundSchema,
   sessionBelong,
   sessionCompact,
+  sessionFork,
   sessionGet,
   sessionGoalClear,
   sessionGoalCreate,
@@ -672,6 +675,18 @@ const FOLLOWER_WAIT_MS = 1_000;
 
 /** The least time between two `session.activity` records of one session. */
 const ACTIVITY_EVERY_MS = 5_000;
+
+/** How many hex digits of the SHA-256 of a tool call's arguments an activity record carries. */
+const ACTIVITY_SIG_HEX = 16;
+
+/**
+ * A short digest of a tool call's arguments, over their stable JSON: two calls with the same
+ * arguments (however their keys were written) have the same signature, and the arguments
+ * themselves — paths, secrets — are never kept.
+ */
+function activitySignature(args: JsonValue): string {
+  return createHash("sha256").update(stableJson(args)).digest("hex").slice(0, ACTIVITY_SIG_HEX);
+}
 
 /** How many launches' boxes are kept in memory for the explanation of a failed start. */
 const MAX_BOX_VIEWS = 64;
@@ -2081,8 +2096,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       // The latest decision seen since the last record: a record carries it, so a burst of marked
       // tool calls is throttled like the rest and says what was decided last.
       let pending: PermissionMark | undefined;
-      // The latest tool name seen since the last record, when it is a short identifier.
-      let pendingTool: string | undefined;
+      // The latest tool seen since the last record, when its name is a short identifier: the name
+      // and the signature of its arguments stay paired, from the same call.
+      let pendingTool: { tool: string; callId?: string; sig?: string } | undefined;
       // The model the session is known to run: the harness says it again on every launch, and a
       // record says it once.
       let named = modelOf(ref);
@@ -2506,15 +2522,59 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     : event.kind === "tool-call" || event.kind === "tool-result"
                       ? event.name
                       : undefined;
-                if (toolName !== undefined) {
-                  const tool = ActivityToolSchema.safeParse(toolName);
-                  if (tool.success) pendingTool = tool.data;
+                const parsedTool = toolName === undefined ? undefined : ActivityToolSchema.safeParse(toolName);
+                if (event.kind === "tool-call") {
+                  // A tool call with an invalid name is dropped whole, its digest included: it
+                  // belongs to no tool, and never to the tool of an earlier call.
+                  if (parsedTool?.success === true) {
+                    const sig = event.input === undefined ? undefined : activitySignature(event.input);
+                    pendingTool = {
+                      tool: parsedTool.data,
+                      ...(event.callId === undefined ? {} : { callId: event.callId }),
+                      ...(sig === undefined ? {} : { sig }),
+                    };
+                  }
+                } else if (event.kind === "tool-result") {
+                  const sameCall = event.callId !== undefined && pendingTool?.callId === event.callId;
+                  const callConflict =
+                    event.callId !== undefined &&
+                    pendingTool?.callId !== undefined &&
+                    pendingTool.callId !== event.callId;
+                  if (sameCall) {
+                    // The result of the pending call keeps its signature.
+                  } else if (callConflict) {
+                    // The result of another call keeps no signature of the pending one.
+                    pendingTool =
+                      parsedTool?.success === true
+                        ? {
+                            tool: parsedTool.data,
+                            ...(event.callId === undefined ? {} : { callId: event.callId }),
+                          }
+                        : undefined;
+                  } else if (parsedTool?.success === true) {
+                    if (pendingTool?.tool === parsedTool.data) {
+                      // A matching result keeps the signature of its tool's call.
+                      if (pendingTool.callId === undefined && event.callId !== undefined) {
+                        pendingTool = { ...pendingTool, callId: event.callId };
+                      }
+                    } else {
+                      pendingTool = {
+                        tool: parsedTool.data,
+                        ...(event.callId === undefined ? {} : { callId: event.callId }),
+                      };
+                    }
+                  }
+                } else if (parsedTool?.success === true) {
+                  // An activity or permission mark names a tool but carries no arguments: a
+                  // different tool cannot keep the signature of the pending call.
+                  if (pendingTool?.tool !== parsedTool.data) pendingTool = { tool: parsedTool.data };
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
                   pool.touch(ref);
                   const permission = pending;
-                  const tool = pendingTool;
+                  const tool = pendingTool?.tool;
+                  const sig = pendingTool?.sig;
                   pending = undefined;
                   pendingTool = undefined;
                   api.db.transaction((tx) => {
@@ -2523,6 +2583,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                         session: ref,
                         ...(permission === undefined ? {} : { permission }),
                         ...(tool === undefined ? {} : { tool }),
+                        ...(sig === undefined ? {} : { sig }),
                       }),
                     );
                     dbRecordActivity(tx.client, ref, rec.at);
@@ -3314,6 +3375,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                         ...(attachmentsSummary.length > 0 ? { attachments: attachmentsSummary } : {}),
                         ...(controlSide.delegation === true ? { delegation: true as const } : {}),
                         ...(controlSide.compact === true ? { compact: true as const } : {}),
+                        ...(controlSide.fork === true ? { fork: true as const } : {}),
                         ...(controlSide.goal === true ? { goal: true as const } : {}),
                       },
                     }),
@@ -7369,6 +7431,273 @@ ${message}`,
     );
 
     api.action(
+      action(sessionFork, {
+        // Forking creates a new independent child session: never retry blindly if cut off.
+        recovery: "do-not-repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx): Promise<z.output<typeof sessionFork.output>> => {
+          const { ref: parentRef, id: parentId, control } = controlOf(input.session, "fork", ctx.caller);
+          checkActiveControl(parentRef, ctx.caller);
+          if (ended(parentRef)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          if (control.fork === undefined) {
+            throw new Unsupported(parentId.harness, "control", "fork", "the control side does not implement fork");
+          }
+          const releaseParent = pool.acquireTurn(parentRef);
+          try {
+            await ensureAttached(parentRef, ctx.caller, ctx);
+            return await withSessionLock(parentRef, async () => {
+              checkActiveControl(parentRef, ctx.caller);
+              if (ended(parentRef)) {
+                throw new SessionRefusal("ended-session", "the session has ended");
+              }
+              if ((await control.state(parentId)) === "running") {
+                throw new SessionRefusal("session-busy", "cannot fork a session while a turn is running");
+              }
+              const parentOwned = startedOf(parentRef);
+              if (parentOwned === undefined) {
+                throw new SessionRefusal("unknown-session", `parent session "${parentRef}" has no persisted start record`);
+              }
+              const restored = lastLaunchOf(parentRef);
+              const ownerRun = ownerRunOf(parentRef);
+              const issuer = issuerForAttach(parentRef, ctx.caller, restored);
+              const { visible, rules } = narrowRequestedForIssuer(
+                issuer,
+                parentId.harness,
+                restored,
+                undefined,
+                parentOwned,
+                ownerRun,
+                false,
+              );
+              const fenced = mcpTurnProtected(parentOwned.id);
+              if (fenced) requireMcpTurnTransport(parentId.harness, visible.actions);
+
+              const startedIn = restored?.cwd ?? parentOwned.cwd;
+              const inheritedBox = parentOwned.parentSession !== undefined ? parentOwned.boxAccess : undefined;
+              const boxRequest =
+                parentOwned.box === false || parentOwned.box === "harness"
+                  ? parentOwned.box
+                  : parentOwned.box ?? inheritedBox;
+              const boxChoice = resolveBoxChoice(parentId.harness, boxRequest, inheritedBox);
+              requirePlainChild(boxRequest, issuer);
+              requireHarnessBox(boxChoice, issuer);
+
+              let launch = await launchFor(
+                rules,
+                startedIn,
+                parentId.harness,
+                boxRequest,
+                issuer,
+                inheritedBox,
+                parentOwned.mode,
+                visible.actions,
+              );
+              const tools = toolsOfSession(parentOwned.tools, launch.tools);
+              const childMark = randomUUID();
+              const childMode = parentOwned.mode;
+              const effectiveContext: ContextMode = parentOwned.context ?? DEFAULT_CONTEXT_MODE;
+              const parentModel = modelOf(parentRef);
+              const blockOptions =
+                parentOwned.options !== undefined && Object.keys(parentOwned.options).length > 0
+                  ? parentOwned.options
+                  : undefined;
+              const originKind = parentOwned.originKind ?? originKindOf(ctx.caller);
+              const background = parentOwned.background ?? false;
+              const recordedBox =
+                parentOwned.box === undefined ? undefined : parentOwned.box;
+              const boxAccess =
+                launch.boxed === undefined
+                  ? parentOwned.boxAccess
+                  : { only: launch.boxed.plan.request.items.map(({ item }) => item) };
+              const requestedModel = parentModel;
+
+              const contextPlan = await launchEnvironment
+                .prepare(ctx, {
+                  mark: childMark,
+                  harness: parentId.harness,
+                  stage: "start",
+                  control,
+                  cwd: startedIn,
+                  temp: launch.boxed?.temp,
+                  request: launch.boxed?.box,
+                  model: parentModel,
+                  mode: childMode,
+                  tools,
+                  disabled: visible.disabledTools,
+                })
+                .catch((error: unknown) => {
+                  if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+                  throw error;
+                });
+              launch = withPreparedBox(launch, contextPlan) ?? launch;
+
+              const tokenParent =
+                ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
+                  ? (restored?.parent ?? persistentGrantParentOf(issuer))
+                  : issuer;
+              const childToken = tokenFor(childMark, rules, tokenParent, fenced);
+              const childServers = serversOf(
+                visible.actions,
+                childMark,
+                childToken,
+                fenced ? mcpTransportFor(childMark, tokenParent) : undefined,
+              );
+
+              await pool.makeRoom(parentId.harness, parentRef);
+
+              let persistedChild: { ref: SessionRef; id: NiwaSessionId; sessionId: SessionId } | undefined;
+              const persistChild = (childSessionId: SessionId, at?: string) => {
+                if (childSessionId.native === parentId.native) {
+                  throw new Unavailable(
+                    parentId.harness,
+                    "control",
+                    "fork",
+                    "fork did not produce a distinct native session id",
+                  );
+                }
+                const childRef = sessionRef(childSessionId);
+                const issued = sessionIds.issue(ctx.operationId);
+                const effectiveChildMode = childMode;
+                ctx.db.transaction((tx) => {
+                  const startedRec = markSynced(
+                    tx.emit(SessionStarted, {
+                      session: childRef,
+                      id: issued,
+                      ...(requestedModel === undefined ? {} : { requestedModel }),
+                      ...(ownerRun === undefined ? {} : { run: ownerRun }),
+                      parentSession: parentRef,
+                      ...(boxAccess === undefined ? {} : { boxAccess }),
+                      disabledTools: [...visible.disabledTools],
+                      ...(tools === undefined ? {} : { tools }),
+                      context: effectiveContext,
+                      originKind,
+                      background,
+                      ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                      ...(parentOwned.effort === undefined ? {} : { effort: parentOwned.effort }),
+                      ...(effectiveChildMode === undefined ? {} : { mode: effectiveChildMode }),
+                      ...(blockOptions === undefined ? {} : { options: blockOptions }),
+                      ...(recordedBox === undefined ? {} : { box: recordedBox }),
+                      ...(parentOwned.stuckAfter === undefined ? {} : { stuckAfter: parentOwned.stuckAfter }),
+                    }),
+                  );
+                  tx.emit(SessionForked, {
+                    parent: parentRef,
+                    session: childRef,
+                    id: issued,
+                    ...(at === undefined ? {} : { at }),
+                  });
+                  dbInsertSession(tx.client, {
+                    ref: childRef,
+                    id: issued,
+                    seed: ctx.operationId,
+                    ...(ownerRun === undefined ? {} : { run: ownerRun }),
+                    parentSession: parentRef,
+                    ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                    ...(parentOwned.effort === undefined ? {} : { effort: parentOwned.effort }),
+                    ...(effectiveChildMode === undefined ? {} : { mode: effectiveChildMode }),
+                    context: effectiveContext,
+                    ...(blockOptions === undefined ? {} : { options: blockOptions }),
+                    ...(tools === undefined ? {} : { tools }),
+                    ...(recordedBox === undefined ? {} : { box: recordedBox }),
+                    ...(boxAccess === undefined ? {} : { boxAccess }),
+                    disabledTools: [...visible.disabledTools],
+                    ...(parentOwned.stuckAfter === undefined ? {} : { stuckAfter: parentOwned.stuckAfter }),
+                    originKind,
+                    background,
+                    grantMark: childMark,
+                    startedAt: startedRec.at,
+                  });
+                  if (fenced) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
+                  const markedRec = markSynced(tx.emit(SessionMarked, { session: childRef, mark: childMark }));
+                  dbRecordMark(tx.client, childRef, childMark, markedRec.at);
+                });
+                persistedChild = { ref: childRef, id: issued, sessionId: childSessionId };
+              };
+
+              let result: Awaited<ReturnType<NonNullable<SessionControl["fork"]>>>;
+              try {
+                result = await recording(childMark, parentId.harness, launch, ctx, () =>
+                  control.fork!(parentId, {
+                    ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
+                    ...(parentModel === undefined ? {} : { model: parentModel }),
+                    ...(parentOwned.effort === undefined ? {} : { effort: parentOwned.effort }),
+                    ...(childMode === undefined ? {} : { mode: childMode }),
+                    context: effectiveContext,
+                    ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                    ...(blockOptions === undefined ? {} : { blocks: blockOptions }),
+                    visible,
+                    servers: childServers,
+                    env: { [TOKEN_ENV]: childToken, ...launchEnv(launch) },
+                    reverse: reverse.handlerFor(
+                      rules,
+                      ownerRun === undefined ? starterOf(issuer) : owner,
+                      ownToolPrefix(visible.actions),
+                    ),
+                    ...launchOptions(launch, childMark),
+                    ...(tools === undefined ? {} : { tools }),
+                    ...(input.at === undefined ? {} : { at: input.at }),
+                    named: (namedChild) => {
+                      persistChild(namedChild, input.at);
+                    },
+                  }),
+                );
+              } catch (error) {
+                if (persistedChild !== undefined) {
+                  await control.close?.(persistedChild.sessionId).catch(() => undefined);
+                  const reason = `fork failed: ${error instanceof Error ? error.message : String(error)}`;
+                  ctx.db.transaction((tx) => {
+                    const rec = markSynced(tx.emit(SessionEnded, { session: persistedChild!.ref, reason }));
+                    dbRecordEnded(tx.client, persistedChild!.ref, reason, rec.at);
+                  });
+                } else if (launch.boxed !== undefined) {
+                  rmSync(launch.boxed.temp, { recursive: true, force: true });
+                }
+                throw error;
+              }
+
+              if (persistedChild === undefined) {
+                persistChild(result.session, result.at ?? input.at);
+              }
+              const child = persistedChild!;
+              await launchEnvironment.ready(ctx, child.ref, contextPlan);
+              if (parentModel !== undefined) {
+                await ctx.emit(SessionModel, { session: child.ref, model: parentModel });
+              }
+              if (!ended(child.ref)) {
+                pool.register({
+                  ref: child.ref,
+                  id: child.sessionId,
+                  harness: parentId.harness,
+                  processModel: processModelOf(parentId.harness),
+                  ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                  control,
+                });
+                follow(control, child.ref, child.sessionId);
+              }
+              pool.touch(parentRef);
+              return {
+                session: child.id,
+                ref: child.ref,
+                parent: parentOwned.id,
+                parentRef,
+                harness: parentId.harness,
+                ...(result.mode ?? childMode ? { mode: result.mode ?? childMode } : {}),
+                context: effectiveContext,
+                ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                ...((result.at ?? input.at) === undefined ? {} : { at: result.at ?? input.at }),
+              };
+            });
+          } finally {
+            releaseParent();
+          }
+        },
+      }),
+    );
+
+    api.action(
       action(sessionEnd, {
         // Ending a session that ended already leaves it as it is: it may be made again.
         recovery: "repeat",
@@ -8928,7 +9257,7 @@ function optionsOf(bindings: readonly HarnessBinding[], harness: string): KindOp
 }
 
 /** An ability of the control side, as an installation declares it. */
-type ControlAbility = "start" | "resume" | "send" | "interrupt" | "ask" | "compact";
+type ControlAbility = "start" | "resume" | "send" | "interrupt" | "ask" | "compact" | "fork";
 
 /** The installation of a harness, as the bindings know it. */
 function instanceOf(bindings: readonly HarnessBinding[], harness: string): Harness {
@@ -9094,6 +9423,7 @@ export {
   SESSION_TYPES,
   BelongingSource,
   SessionCompacted,
+  SessionForked,
   SessionActivity,
   SessionAdmissionChanged,
   SessionAdvisor,
@@ -9261,6 +9591,7 @@ export {
   TurnWaitRequestSchema,
   sessionBelong,
   sessionCompact,
+  sessionFork,
   sessionGet,
   sessionGoalClear,
   sessionGoalCreate,

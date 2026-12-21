@@ -71,6 +71,7 @@ export const ControlDeclarationSchema = z
     attachments: AttachmentsDeclarationSchema.optional(),
     delegation: SupportSchema.optional(),
     compact: SupportSchema.optional(),
+    fork: SupportSchema.optional(),
     goal: SupportSchema.optional(),
   })
   .strict();
@@ -159,6 +160,7 @@ export function sidesOf(declared: KindCapabilities): SideCapabilities {
                 }),
             ...(control.delegation === undefined ? {} : { delegation: on(control.delegation) }),
             ...(control.compact === undefined ? {} : { compact: on(control.compact) }),
+            ...(control.fork === undefined ? {} : { fork: on(control.fork) }),
             ...(control.goal === undefined ? {} : { goal: on(control.goal) }),
           },
         }
@@ -202,7 +204,7 @@ export function excessOf(
   check("reading", sides.reading, declared.reading);
   check("insert", sides.insert, declared.insert);
   if (sides.control !== undefined) {
-    const { launch, tools, attachments, delegation, compact, goal, ...abilities } = sides.control;
+    const { launch, tools, attachments, delegation, compact, fork, goal, ...abilities } = sides.control;
     check("control", abilities, declared.control);
     if (tools !== undefined) check("control.tools", tools, declared.control.tools);
     if (attachments !== undefined) {
@@ -218,6 +220,9 @@ export function excessOf(
     }
     if (compact === true && declared.control.compact?.supported !== true) {
       excess.push("control.compact");
+    }
+    if (fork === true && declared.control.fork?.supported !== true) {
+      excess.push("control.fork");
     }
     if (goal === true && declared.control.goal?.supported !== true) {
       excess.push("control.goal");

@@ -15,6 +15,7 @@ import {
   SessionTurnHandle,
   sessionAsk,
   sessionCompact,
+  sessionFork,
   sessionEnd,
   sessionInterrupt,
   sessionStart,
@@ -133,6 +134,14 @@ export class SessionHandle implements AsyncDisposable {
     return await this.#caller.call(sessionCompact, {
       session: this.id,
       ...(options?.customInstructions === undefined ? {} : { customInstructions: options.customInstructions }),
+    });
+  }
+
+  /** Fork this idle session into a new independent warm child session when supported by its harness. */
+  async fork(options?: { readonly at?: string }): Promise<z.output<typeof sessionFork.output>> {
+    return await this.#caller.call(sessionFork, {
+      session: this.id,
+      ...(options?.at === undefined ? {} : { at: options.at }),
     });
   }
 

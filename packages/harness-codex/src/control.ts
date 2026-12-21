@@ -24,6 +24,8 @@ import type {
   AttachmentCapabilities,
   ContextMode,
   DeliveryReceipt,
+  ForkOptions,
+  ForkResult,
   HarnessModel,
   LifeEvent,
   McpServerSpec,
@@ -1070,9 +1072,9 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   async function spawnSession(
     cwd: string | undefined,
     plan: Pick<StartOptions, "env" | "tools" | "box">,
-    ability: "start" | "resume" = "start",
+    ability: "start" | "resume" | "fork" = "start",
   ): Promise<LiveSession> {
-    if (disposed) throw unavailable("start", "the control side is disposed");
+    if (disposed) throw unavailable(ability, "the control side is disposed");
     // A tool mode Codex cannot hold is refused before the child exists.
     requireCodexTools(harnessId, ability, plan.tools);
     const creating = spawnAgent({
@@ -1618,6 +1620,103 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     resume,
     attachIdle: (id, plan) => resume(id, plan, true),
 
+    /**
+     * Forks an idle Codex thread via `thread/fork` inside a fresh `codex app-server` process.
+     * The parent process and thread remain live and untouched, and the child receives its own
+     * process, launch authority, MCP servers, sandbox posture, and reverse handler.
+     */
+    async fork(id: SessionId, forkOptions?: ForkOptions): Promise<ForkResult> {
+      if (disposed) throw unavailable("fork", "the control side is disposed");
+      const parent = requireSession(id, "fork");
+      if (parent.ended || parent.stopping) {
+        throw unavailable("fork", parent.failure ?? "the parent session process has ended");
+      }
+      if (parent.busy || parent.activeTurnId !== undefined) {
+        throw unavailable("fork", "cannot fork while a turn is running");
+      }
+      const model = forkOptions?.model ?? defaultModel;
+      const effort = forkOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
+      const mode = modeOf(forkOptions?.mode, options.mode, CODEX_LAUNCH);
+      const context =
+        forkOptions?.context === undefined
+          ? (parent.context ?? rememberedContext.get(id.native) ?? defaultContext)
+          : ContextModeSchema.parse(forkOptions.context);
+      requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
+      const callerConfig = codexCallerConfig(
+        harnessId,
+        "fork",
+        forkOptions?.servers,
+        forkOptions?.visible,
+      );
+      const systemAppend =
+        forkOptions?.systemAppend !== undefined
+          ? normalizeSystemAppend(forkOptions.systemAppend)
+          : (parent.systemAppend ?? systemAppends.get(id.native));
+      const spawnCwd = forkOptions?.cwd ?? rememberedCwd.get(id.native);
+      const threadConfig = codexThreadConfig(
+        callerConfig,
+        context,
+        codexHomeOf(options.home, forkOptions ?? {}),
+        spawnCwd,
+      );
+      const spawned = await spawnSession(spawnCwd, forkOptions ?? {}, "fork");
+      spawned.reverse = forkOptions?.reverse;
+      const outer = outerBoxOf(forkOptions ?? {});
+      spawned.outerBox = outer;
+      let childNativeId: string;
+      try {
+        const forked = await call(spawned, "thread/fork", {
+          ...threadParams(model, threadConfig, mode, outer, forkOptions?.posture, systemAppend),
+          ...(spawnCwd === undefined ? {} : { cwd: spawnCwd }),
+          threadId: id.native,
+          excludeTurns: true,
+          ...(forkOptions?.at === undefined ? {} : { lastTurnId: forkOptions.at }),
+        });
+        if (!forked.ok) {
+          throw unavailable("fork", forked.error ?? "the CLI did not fork the thread");
+        }
+        const reportedId = idOf(asRecord(forked.result).thread);
+        if (reportedId === undefined) {
+          throw unavailable("fork", "the CLI forked the thread without naming the child");
+        }
+        if (reportedId === id.native) {
+          throw unavailable("fork", "the CLI did not create a distinct thread id for the fork");
+        }
+        if (disposed || spawned.ended) {
+          throw unavailable("fork", spawned.failure ?? "the forked session did not outlive its fork");
+        }
+        childNativeId = reportedId;
+        reportModel(spawned, forked.result);
+        spawned.nativeId = childNativeId;
+        spawned.config = callerConfig;
+        spawned.context = context;
+        spawned.systemAppend = systemAppend;
+        spawned.effort = effort === "" ? undefined : effort;
+        sessions.set(childNativeId, spawned);
+      } catch (error) {
+        await stopSession(spawned);
+        throw error;
+      }
+      const childId = makeSessionId(harnessId, childNativeId);
+      try {
+        await forkOptions?.named?.(childId);
+      } catch (error) {
+        if (sessions.get(childNativeId) === spawned) sessions.delete(childNativeId);
+        await stopSession(spawned);
+        throw error;
+      }
+      systemAppends.remember(childNativeId, systemAppend);
+      rememberedContext.set(childNativeId, context);
+      if (spawned.effort !== undefined) rememberedEffort.set(childNativeId, spawned.effort);
+      else rememberedEffort.delete(childNativeId);
+      if (spawnCwd !== undefined) rememberedCwd.set(childNativeId, spawnCwd);
+      return {
+        session: childId,
+        mode,
+        ...(forkOptions?.at === undefined ? {} : { at: forkOptions.at }),
+      };
+    },
+
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
       const session = sessions.get(id.native);
       if (session === undefined) {
@@ -1831,7 +1930,7 @@ function mapCodexModels(result: unknown): HarnessModel[] {
  * tools and installed MCP servers contribute their own. Its thread API supplies
  * no exact filter over the effective catalog.
  */
-function requireCodexTools(harness: HarnessId, ability: "start" | "resume", tools: ToolsMode | undefined): void {
+function requireCodexTools(harness: HarnessId, ability: "start" | "resume" | "fork", tools: ToolsMode | undefined): void {
   if (tools === undefined || tools === "all") return;
   throw new Unsupported(harness, "control", ability,
     `${describeToolsMode(tools)}: Codex app-server cannot enforce an exact tool list`);
@@ -1856,7 +1955,7 @@ function sameConfig(
  */
 function codexCallerConfig(
   harness: HarnessId,
-  ability: "start" | "resume",
+  ability: "start" | "resume" | "fork",
   servers: readonly McpServerSpec[] | undefined,
   visible: VisibleActions | undefined,
 ): Record<string, unknown> | undefined {

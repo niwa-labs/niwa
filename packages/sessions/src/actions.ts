@@ -8,6 +8,7 @@
 
 import { z } from "zod";
 import { TurnEffectsSchema } from "./retry.ts";
+import { SessionRefSchema } from "./identity.ts";
 
 import { JsonSchemaValue, actionRef } from "@niwa-labs/core";
 import {
@@ -331,6 +332,7 @@ const OverviewControlSchema = z.object({
   attachments: z.array(z.enum(["image", "file"])).optional(),
   delegation: z.literal(true).optional(),
   compact: z.literal(true).optional(),
+  fork: z.literal(true).optional(),
   goal: z.literal(true).optional(),
 });
 
@@ -724,4 +726,31 @@ export const sessionDelegationTranscript = actionRef("session.delegation.transcr
     before: z.string().min(1).optional().describe("Cursor from previous page for older updates"),
   }),
   output: DelegationTranscriptResultSchema,
+});
+
+export const sessionFork = actionRef("session.fork", {
+  description:
+    "Fork an idle session into a new independent warm child session when supported by its harness. The parent session remains live and unchanged.",
+  input: z.object({
+    session: SessionRefInput.describe("Parent session id (s-...) or { harness, native } ref"),
+    at: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe(
+        "Optional native boundary to fork from (harness-specific entry, message, or turn id). Omit to fork at the current head.",
+      ),
+  }),
+  output: z.object({
+    session: NiwaSessionIdSchema,
+    ref: SessionRefSchema,
+    parent: NiwaSessionIdSchema,
+    parentRef: SessionRefSchema,
+    harness: z.string().min(1),
+    mode: SessionModeSchema.optional(),
+    context: ContextModeSchema.optional(),
+    cwd: z.string().optional(),
+    at: z.string().optional(),
+  }),
 });
