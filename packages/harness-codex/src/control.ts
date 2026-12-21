@@ -1946,6 +1946,19 @@ function sameConfig(
 }
 
 /**
+ * Only niwa's own session-bound MCP server carries both the reserved name `niwa` and a niwa
+ * session binding variable (`NIWA_SESSION_MARK`, `NIWA_VISIBLE`, or `NIWA_ID`). The server
+ * enforces the session grant itself, so Codex should not prompt again for its tools.
+ */
+function isBoundNiwaMcpServer(server: McpServerSpec): boolean {
+  if (server.name !== "niwa") return false;
+  return ["NIWA_SESSION_MARK", "NIWA_VISIBLE", "NIWA_ID"].some((key) => {
+    const value = server.env[key];
+    return typeof value === "string" && value.trim() !== "";
+  });
+}
+
+/**
  * The Codex config requested by the caller (servers niwa supplies and built-in tools to switch
  * off), before ambient isolation overrides are layered in.
  *
@@ -1967,6 +1980,7 @@ function codexCallerConfig(
       args: [...server.args],
       ...(Object.keys(server.env).length === 0 ? {} : { env: { ...server.env } }),
       ...(server.tools === undefined ? {} : { enabled_tools: [...new Set(server.tools)].sort() }),
+      ...(isBoundNiwaMcpServer(server) ? { default_tools_approval_mode: "approve" } : {}),
       enabled: true,
     }]));
   }

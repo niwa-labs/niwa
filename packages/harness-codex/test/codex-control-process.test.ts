@@ -979,6 +979,7 @@ test("a session is given its server and its switched-off tools in the config of 
         args: ["/tmp/home", "--stdio"],
         env: { NIWA_VISIBLE: "task.create" },
         enabled_tools: ["task_create"],
+        default_tools_approval_mode: "approve",
         enabled: true,
       },
       "fixture.empty": { command: "fixture", args: [], enabled_tools: [], enabled: true },
@@ -989,6 +990,96 @@ test("a session is given its server and its switched-off tools in the config of 
     "features.plugins": false,
     web_search: "disabled",
   });
+
+  await codex.dispose();
+});
+
+test("bound niwa MCP server is auto-approved in harness-boxed full mode and on resume, while third-party servers are not", async () => {
+  process.env.FAKE_MODE = "hold";
+  const codex = control({ mode: "full" });
+  const harnessFull = {
+    inner: "on" as const,
+    approval: "never" as const,
+    launch: {},
+    enforcedBy: { reach: "harness" as const, approval: "harness" as const },
+  };
+  const niwaServer = {
+    name: "niwa",
+    command: "/usr/bin/niwa",
+    args: ["--stdio"],
+    env: { NIWA_SESSION_MARK: "mark-1", NIWA_VISIBLE: "task.create", NIWA_ID: "tok-1" },
+    tools: ["task_create"],
+  };
+  const thirdPartyWithMarker = {
+    name: "third-party",
+    command: "/usr/bin/third-party",
+    args: [],
+    env: { NIWA_SESSION_MARK: "spoof" },
+    tools: ["other_tool"],
+  };
+  const { session: id } = await codex.start({
+    prompt: promptFromText(""),
+    mode: "full",
+    posture: harnessFull,
+    servers: [niwaServer, thirdPartyWithMarker],
+  });
+
+  const started = (await requests()).filter((frame) => frame.method === "thread/start").at(-1);
+  expect(started?.params).toMatchObject({ approvalPolicy: "never", sandbox: "workspace-write" });
+  expect(started?.params.config).toEqual({
+    mcp_servers: {
+      niwa: {
+        command: "/usr/bin/niwa",
+        args: ["--stdio"],
+        env: { NIWA_SESSION_MARK: "mark-1", NIWA_VISIBLE: "task.create", NIWA_ID: "tok-1" },
+        enabled_tools: ["task_create"],
+        default_tools_approval_mode: "approve",
+        enabled: true,
+      },
+      "third-party": {
+        command: "/usr/bin/third-party",
+        args: [],
+        env: { NIWA_SESSION_MARK: "spoof" },
+        enabled_tools: ["other_tool"],
+        enabled: true,
+      },
+    },
+    "features.apps": false,
+    "features.plugins": false,
+    "sandbox_workspace_write.network_access": true,
+  });
+
+  // A server named "niwa" without any niwa session binding env var must not be auto-approved.
+  await codex.stop(id);
+  await codex.resume(id, {
+    mode: "full",
+    posture: harnessFull,
+    servers: [{ name: "niwa", command: "/usr/bin/impostor", args: [], env: { OTHER: "1" }, tools: ["x"] }],
+  });
+  expect(await threadConfig("thread/resume")).toEqual({
+    mcp_servers: {
+      niwa: {
+        command: "/usr/bin/impostor",
+        args: [],
+        env: { OTHER: "1" },
+        enabled_tools: ["x"],
+        enabled: true,
+      },
+    },
+    "features.apps": false,
+    "features.plugins": false,
+    "sandbox_workspace_write.network_access": true,
+  });
+
+  await codex.stop(id);
+  await codex.resume(id, {
+    mode: "full",
+    posture: harnessFull,
+    servers: [niwaServer, thirdPartyWithMarker],
+  });
+  const resumedMcp = (await threadConfig("thread/resume"))?.mcp_servers as Record<string, Record<string, unknown>>;
+  expect(resumedMcp["niwa"]?.default_tools_approval_mode).toBe("approve");
+  expect(resumedMcp["third-party"]).not.toHaveProperty("default_tools_approval_mode");
 
   await codex.dispose();
 });

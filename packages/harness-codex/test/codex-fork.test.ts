@@ -120,6 +120,22 @@ test("codex fork runs thread/fork in a fresh process, preserves parent, and hono
     at: "turn-1",
     env: { TEST_TOKEN: "child-tok" },
     systemAppend: "child-append",
+    servers: [
+      {
+        name: "niwa",
+        command: "/usr/bin/niwa",
+        args: ["--stdio"],
+        env: { NIWA_SESSION_MARK: "child-mark", NIWA_VISIBLE: "task.create", NIWA_ID: "child-tok" },
+        tools: ["task_create"],
+      },
+      {
+        name: "external",
+        command: "/usr/bin/external",
+        args: [],
+        env: {},
+        tools: ["read"],
+      },
+    ],
     named: (child) => {
       named.push(child.native);
     },
@@ -146,7 +162,29 @@ test("codex fork runs thread/fork in a fresh process, preserves parent, and hono
     lastTurnId: "turn-1",
     cwd: dir,
     developerInstructions: "child-append",
+    config: {
+      mcp_servers: {
+        niwa: {
+          command: "/usr/bin/niwa",
+          args: ["--stdio"],
+          env: { NIWA_SESSION_MARK: "child-mark", NIWA_VISIBLE: "task.create", NIWA_ID: "child-tok" },
+          enabled_tools: ["task_create"],
+          default_tools_approval_mode: "approve",
+          enabled: true,
+        },
+        external: {
+          command: "/usr/bin/external",
+          args: [],
+          enabled_tools: ["read"],
+          enabled: true,
+        },
+      },
+      "features.apps": false,
+      "features.plugins": false,
+    },
   });
+  const forkMcp = ((forkReq?.["params"] as Record<string, unknown>)?.["config"] as Record<string, unknown>)?.["mcp_servers"] as Record<string, Record<string, unknown>>;
+  expect(forkMcp["external"]).not.toHaveProperty("default_tools_approval_mode");
 
   // Closing child leaves parent warm and idle.
   await c.close!(forked.session);
