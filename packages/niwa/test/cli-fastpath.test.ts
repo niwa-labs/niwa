@@ -1009,7 +1009,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
               severity: "notice",
               short: "claude",
               title: "Current session work",
-              origin: "system",
+              origin: "agent",
               measures: [],
               open: { type: "entity", ref: { kind: "session", id: "s-cur" } },
               commands: [],
@@ -1063,7 +1063,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(rows).toHaveLength(3);
       expect(rows[0]).toContain("⚡ 3 ");
       expect(rows[0]).toContain("━");
-      expect(rows[0]).toContain("│  Session [");
+      expect(rows[0]).toContain("│  Session ");
       expect(rows[0]).toContain("7 calls");
       expect(rows[1]).toContain("   ↳ Repo rollout");
       expect(rows[1]).toContain("Worker B");
@@ -1084,7 +1084,8 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
         { env: ownerEnv, stdin: stdinJson },
       );
       expect(sessionRow.code, sessionRow.err).toBe(0);
-      expect(sessionRow.out).toContain("   ↳ Session [");
+      expect(sessionRow.out).toContain("   ↳ Session ");
+      expect(sessionRow.out).not.toContain("Session [");
       expect(sessionRow.out).toContain("7 calls");
       expect(sessionRow.out).toContain("Current session work");
       expect(Bun.stringWidth(sessionRow.out.trimEnd())).toBeLessThanOrEqual(90);
