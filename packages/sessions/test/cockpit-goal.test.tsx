@@ -1104,6 +1104,14 @@ describe("Cockpit Session Goal panel", () => {
     const view = await harness.mount(
       createElement(Detail, { params: { id: "s-1" }, layout: "full", client: harness.client } as never),
     );
+    const toggle = view.container.querySelector<HTMLButtonElement>('[data-slot="session-goal-toggle"]');
+    expect(toggle).not.toBeNull();
+    await act(async () => {
+      toggle!.click();
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
     const pause = view.container.querySelector<HTMLButtonElement>('[data-slot="goal-pause"]');
     expect(pause).not.toBeNull();
     await act(async () => {
@@ -1141,6 +1149,14 @@ describe("Cockpit Session Goal panel", () => {
     const view = await harness.mount(
       createElement(Detail, { params: { id: "s-1" }, layout: "full", client: harness.client } as never),
     );
+    const toggle = view.container.querySelector<HTMLButtonElement>('[data-slot="session-goal-toggle"]');
+    expect(toggle).not.toBeNull();
+    await act(async () => {
+      toggle!.click();
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
     const clear = view.container.querySelector<HTMLButtonElement>('[data-slot="goal-clear"]');
     expect(clear).not.toBeNull();
     await act(async () => {

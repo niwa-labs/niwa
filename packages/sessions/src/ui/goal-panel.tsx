@@ -53,12 +53,20 @@ function isUnsupportedError(error: unknown): boolean {
   return /unsupported|not supported|does not support|not implemented/i.test(errorMessage(error));
 }
 
+function isUnavailableSessionError(error: unknown): boolean {
+  const code = error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  if (typeof code === "string" && /^(denied|forbidden|not_found|notfound)$/i.test(code)) return true;
+  return /^no session\b/i.test(errorMessage(error));
+}
+
 export interface GoalPanelProps {
   readonly sessionId: string;
   readonly goal: SessionGoal | null | undefined;
   readonly viewer: ViewerSummary | null;
   /** Current session state: creation is not offered for an ended session. */
   readonly sessionState?: string;
+  /** Collapse the empty creation form behind a compact toggle button (e.g. narrow desk sidebar). */
+  readonly compactEmpty?: boolean;
   /** Reports a goal change; `source` tells a mutation from a fallback read. */
   readonly onChange?: (goal: SessionGoal | null, source?: "read" | "mutation") => void;
 }
@@ -79,11 +87,12 @@ const EMPTY_FORM: CreateFormState = {
   verifyTimeoutSeconds: "",
 };
 
-export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: GoalPanelProps) {
+export function GoalPanel({ sessionId, goal, viewer, sessionState, compactEmpty = false, onChange }: GoalPanelProps) {
   const client = useNiwa();
   const [liveGoal, setLiveGoal] = useState<SessionGoal | null | undefined>(goal);
   const [loaded, setLoaded] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
+  const [createExpanded, setCreateExpanded] = useState(!compactEmpty);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
@@ -176,9 +185,8 @@ export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: G
       setLoaded(true);
     } catch (err) {
       if (!current()) return;
-      const code = err !== null && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
-      if (isUnsupportedError(err) || code === "denied" || code === "not_found") {
-        // Unsupported harnesses and callers denied goal access see no goal panel at all.
+      if (isUnsupportedError(err) || isUnavailableSessionError(err)) {
+        // Unsupported harnesses, missing sessions, and callers denied goal access see no goal panel at all.
         setUnsupported(true);
       } else {
         setError(errorMessage(err));
@@ -201,6 +209,7 @@ export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: G
       setLiveGoal(goal);
       setPending(null);
       setUnsupported(false);
+      setCreateExpanded(!compactEmpty);
       setForm(EMPTY_FORM);
       setLoaded(false);
       setError(null);
@@ -323,7 +332,9 @@ export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: G
   };
 
   const canOfferCreate = canCreate && sessionState !== "ended" && !unsupported;
-  const visible = current !== null || canOfferCreate || (canGet && loaded && !unsupported);
+  const waitingFirstRead = current === null && goal === undefined && !loaded && canGet;
+  const visible =
+    current !== null || (!waitingFirstRead && (canOfferCreate || (canGet && loaded && !unsupported)));
   if (!visible) return null;
 
   const status = current === null ? undefined : goalStatusMeta(current.status);
@@ -340,9 +351,25 @@ export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: G
   const busy = pending !== null;
 
   return (
-    <Card data-slot="session-goal-panel" className="flex min-w-0 flex-col gap-2 border-b p-3 text-xs">
+    <Card
+      data-slot="session-goal-panel"
+      className="flex max-h-[45%] min-w-0 shrink-0 flex-col gap-2 overflow-y-auto border-b p-3 text-xs"
+    >
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Цель сессии</span>
+        {current === null && canOfferCreate && compactEmpty && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-slot="goal-create-toggle"
+            aria-expanded={createExpanded}
+            className="ml-auto"
+            onClick={() => setCreateExpanded((open) => !open)}
+          >
+            {createExpanded ? "Скрыть форму" : "Задать цель"}
+          </Button>
+        )}
         {current !== null && status !== undefined && (
           <>
             <Badge data-slot="goal-status" variant={status.badgeVariant}>
@@ -526,7 +553,7 @@ export function GoalPanel({ sessionId, goal, viewer, sessionState, onChange }: G
         </>
       )}
 
-      {current === null && canOfferCreate && (
+      {current === null && canOfferCreate && (!compactEmpty || createExpanded) && (
         <form data-slot="goal-create-form" className="flex min-w-0 flex-col gap-2" onSubmit={create}>
           <label className="flex flex-col gap-1">
             <span className="text-[11px] font-medium text-foreground">Новая цель</span>

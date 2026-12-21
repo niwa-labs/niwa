@@ -198,6 +198,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const [readError, setReadError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState("");
   const [discussOpen, setDiscussOpen] = useState(false);
+  const [goalOpen, setGoalOpen] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [history, setHistory] = useState<{ records: SessionRecord[]; hasEarlier: boolean }>();
@@ -230,6 +231,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
     setManaged(id);
     setHistory(undefined);
     setGoal(undefined);
+    setGoalOpen(false);
     lastTailRef.current = null;
   }, [id]);
 
@@ -406,6 +408,11 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const brokenMcp =
     session?.mcpServers?.filter((m) => m.status === "failed" || m.status === "needs-auth") ?? [];
 
+  const canManageGoal =
+    /^s-[0-9a-z-]+$/i.test(managed) &&
+    (viewerCan(viewer, "session.goal.get") || viewerCan(viewer, "session.goal.create"));
+  const showGoalPanel = /^s-[0-9a-z-]+$/i.test(managed) && (goal != null || goalOpen);
+
   // Compact card layout
   if (layout === "card") {
     const lastTurn = [...items].reverse().find((it) => it.kind === "turn");
@@ -479,6 +486,18 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
               </span>
             );
           })()}
+          {canManageGoal && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              data-slot="session-goal-toggle"
+              aria-expanded={showGoalPanel}
+              onClick={() => setGoalOpen((v) => !v)}
+            >
+              Цель
+            </Button>
+          )}
           <Button type="button" size="xs" variant="ghost" onClick={() => setDiscussOpen((v) => !v)}>
             Обсудить
           </Button>
@@ -503,12 +522,13 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
         </div>
       )}
 
-      {/^s-[0-9a-z-]+$/i.test(managed) && (
+      {showGoalPanel && (
         <GoalPanel
           sessionId={managed}
           goal={goal}
           viewer={viewer}
           sessionState={state}
+          compactEmpty={layout === "pane" && !goalOpen}
           onChange={changeGoal}
         />
       )}
