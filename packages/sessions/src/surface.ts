@@ -1654,7 +1654,7 @@ export function createSessionsSurface(deps: SessionsSurfaceDeps): SessionsSurfac
         short: "Подсессия",
         title: row.redacted ? `Дочерняя сессия ${row.id}` : `${parentLabel} → ${row.id}`,
         ...(subtitle === undefined ? {} : { subtitle }),
-        origin: "agent",
+        origin: row.background === true ? "system" : "agent",
         measures: [
           { kind: "phase", name: stateName },
           { kind: "time", at: row.lastActivityAt ?? row.startedAt, meaning: "since" },

@@ -1130,7 +1130,7 @@ describe("sessions surface", () => {
     }
   });
 
-  test("sessions.running reports origin system for background sessions only and keeps owner, run and interactive sessions as agent", () => {
+  test("sessions.running and sessions.tree report origin system for background sessions only and keep owner, run and interactive sessions as agent", () => {
     const { sqlite, client, surface, ledger } = setupSurfaceEnv();
     try {
       const visibleRef = "claude visible-1" as SessionRef;
@@ -1138,6 +1138,8 @@ describe("sessions surface", () => {
       const ownerRef = "claude owner-1" as SessionRef;
       const workflowRef = "claude workflow-1" as SessionRef;
       const sessionRef = "claude session-1" as SessionRef;
+      const backgroundChildRef = "claude background-child" as SessionRef;
+      const visibleChildRef = "claude visible-child" as SessionRef;
 
       dbInsertSession(client, {
         ref: visibleRef,
@@ -1189,22 +1191,57 @@ describe("sessions surface", () => {
       });
       dbRecordTurnStarted(client, sessionRef, 1, BASE_TIME + 9);
 
+      dbInsertSession(client, {
+        ref: backgroundChildRef,
+        id: "s-bgc001" as NiwaSessionId,
+        seed: "seed-bc",
+        parentSession: backgroundRef,
+        originKind: "handler",
+        background: true,
+        startedAt: BASE_TIME + 10,
+      });
+      dbRecordTurnStarted(client, backgroundChildRef, 1, BASE_TIME + 11);
+
+      dbInsertSession(client, {
+        ref: visibleChildRef,
+        id: "s-vsc001" as NiwaSessionId,
+        seed: "seed-vc",
+        parentSession: backgroundRef,
+        originKind: "client",
+        background: false,
+        startedAt: BASE_TIME + 12,
+      });
+      dbRecordTurnStarted(client, visibleChildRef, 1, BASE_TIME + 13);
+
       const ownerAuth = makeAuth();
       const snap = surface.sources.sessions.snapshot("default", { seq: 10, at: BASE_TIME + 100 });
       const runningSlice = surface.slices.find((s) => s.id === "sessions.running")!;
-      const project = (id: string) => {
+      const treeSlice = surface.slices.find((s) => s.id === "sessions.tree")!;
+      const projectWith = (
+        slice: typeof runningSlice,
+        id: string,
+      ) => {
         const row = snap.rows.find((r) => r.id === id)!;
         const safe = surface.sources.sessions.visible(ownerAuth, row)!;
-        const item = runningSlice.project(safe, makeSliceCtx(ownerAuth))!;
+        const item = slice.project(safe, makeSliceCtx(ownerAuth))!;
         expect(() => ItemSchema.parse(item)).not.toThrow();
         return item;
       };
+      const project = (id: string) => projectWith(runningSlice, id);
 
       expect(project("s-vis001").origin).toBe("agent");
       expect(project("s-own001").origin).toBe("agent");
       expect(project("s-wrk001").origin).toBe("agent");
       expect(project("s-ses001").origin).toBe("agent");
       expect(project("s-bg0001").origin).toBe("system");
+      expect(project("s-bgc001").origin).toBe("system");
+      expect(project("s-vsc001").origin).toBe("agent");
+
+      // Background children are tagged system on sessions.tree too (like sessions.running),
+      // while an interactive child of a background parent stays user-visible.
+      expect(projectWith(treeSlice, "s-bgc001").origin).toBe("system");
+      expect(projectWith(treeSlice, "s-vsc001").origin).toBe("agent");
+      expect(projectWith(treeSlice, "s-bgc001").session).toBe("s-bgc001");
     } finally {
       ledger.dispose();
       sqlite.close();
