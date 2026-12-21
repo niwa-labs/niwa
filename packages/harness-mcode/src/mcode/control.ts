@@ -706,6 +706,8 @@ export class MinimaxAcpSession {
   recoveringNativeTurn = false;
   subscriptionExhausted = false;
   subscriptionRetryAfterMs: number | undefined;
+  subscriptionResetAtMs: number | undefined;
+  subscriptionObservedAtMs: number | undefined;
   private lastModel: ModelName | undefined;
   /** Latest `models` snapshot advertised by the session (`session/new`, `load`, `resume`, `fork`, `set_model`). */
   models: McodeSessionModels | undefined;
@@ -939,6 +941,8 @@ export class MinimaxAcpSession {
     this.recoveringNativeTurn = false;
     this.subscriptionExhausted = false;
     this.subscriptionRetryAfterMs = undefined;
+    this.subscriptionResetAtMs = undefined;
+    this.subscriptionObservedAtMs = undefined;
     this.toolNames.clear();
     this.running = true;
     this.overdue = undefined;
@@ -958,15 +962,26 @@ export class MinimaxAcpSession {
     });
   }
 
-  /** Prefer the subscription-exhausted rate-limit mark when the turn later fails. */
+  /** Prefer the subscription-exhausted quota mark when the turn later fails. */
   resolveFailure(fallback: TurnFailure): TurnFailure {
-    return this.subscriptionExhausted
-      ? turnFailure("rate-limit", {
-          code: "subscription_exhausted",
-          ...(this.subscriptionRetryAfterMs === undefined ? {} : { retryAfterMs: this.subscriptionRetryAfterMs }),
-          ...(fallback.delivery === undefined ? {} : { delivery: fallback.delivery }),
-        })
-      : fallback;
+    if (!this.subscriptionExhausted) return fallback;
+    const observedAtMs = this.subscriptionObservedAtMs ?? Date.now();
+    const hasReset =
+      this.subscriptionResetAtMs !== undefined &&
+      this.subscriptionResetAtMs > observedAtMs;
+    return turnFailure("quota", {
+      code: "subscription_exhausted",
+      ...(this.subscriptionRetryAfterMs === undefined ? {} : { retryAfterMs: this.subscriptionRetryAfterMs }),
+      limit: {
+        class: "quota",
+        scope: "account",
+        observedAtMs,
+        ...(hasReset ? { resetAtMs: this.subscriptionResetAtMs } : {}),
+        confidence: "verified",
+        source: "provider:subscription",
+      },
+      ...(fallback.delivery === undefined ? {} : { delivery: fallback.delivery }),
+    });
   }
 
   /** The turn is over, however it ended: say how, and release those who wait for the idle. */
@@ -980,6 +995,8 @@ export class MinimaxAcpSession {
     const failure = outcome === "failed" ? (details.failure ?? this.resolveFailure(turnFailure("harness"))) : undefined;
     this.subscriptionExhausted = false;
     this.subscriptionRetryAfterMs = undefined;
+    this.subscriptionResetAtMs = undefined;
+    this.subscriptionObservedAtMs = undefined;
     this.toolNames.clear();
     // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
@@ -1218,12 +1235,18 @@ export class MinimaxAcpSession {
           : outcome.timedOut
             ? "ACP did not answer the prompt in time"
             : "ACP could not deliver the prompt";
-      const rpcFailure = this.dialect.classifyRpcError?.(outcome.data) ?? acpRpcFailure(outcome);
+      const classified = this.dialect.classifyRpcError?.(outcome.data);
+      const rpcFailure =
+        outcome.code === ACP_AUTH_REQUIRED && classified?.kind !== "auth"
+          ? acpRpcFailure(outcome)
+          : (classified ?? acpRpcFailure(outcome));
       // A JSON-RPC error answer says the prompt was refused or the call failed, not that a turn
       // was run and is over (`turn_failed` for this very turn is the dialect's to settle above), so
       // it leaves delivery unsaid: an ambiguous error after tool calls stays for an owner to judge.
       const failure =
-        outcome.code === ACP_AUTH_REQUIRED || rpcFailure.kind === "auth"
+        outcome.code === ACP_AUTH_REQUIRED ||
+        rpcFailure.kind === "auth" ||
+        (rpcFailure.kind === "quota" && (rpcFailure.limit?.resetAtMs !== undefined || this.subscriptionResetAtMs === undefined))
           ? rpcFailure
           : this.resolveFailure(rpcFailure);
       this.failTurn(reason, diagnostic, "failed", undefined, failure);
@@ -1599,14 +1622,26 @@ export function createMinimaxAcpControl(
   ): void {
     if (marks.subscription !== undefined) {
       if (marks.subscription.status === "exhausted") {
+        const observedAtMs = Math.round(at);
         session.subscriptionExhausted = true;
-        session.subscriptionRetryAfterMs =
-          marks.subscription.nextRetryAtMs !== undefined && Number.isFinite(marks.subscription.nextRetryAtMs)
-            ? Math.max(0, Math.round(marks.subscription.nextRetryAtMs - at))
+        session.subscriptionObservedAtMs = observedAtMs;
+        const rawReset = marks.subscription.nextRetryAtMs;
+        const resetAtMs =
+          rawReset !== undefined && Number.isFinite(rawReset) && Number.isSafeInteger(Math.round(rawReset))
+            ? Math.round(rawReset)
             : undefined;
+        if (resetAtMs !== undefined && resetAtMs > observedAtMs) {
+          session.subscriptionResetAtMs = resetAtMs;
+          session.subscriptionRetryAfterMs = resetAtMs - observedAtMs;
+        } else {
+          session.subscriptionResetAtMs = undefined;
+          session.subscriptionRetryAfterMs = undefined;
+        }
       } else if (marks.subscription.status === "recovered") {
         session.subscriptionExhausted = false;
         session.subscriptionRetryAfterMs = undefined;
+        session.subscriptionResetAtMs = undefined;
+        session.subscriptionObservedAtMs = undefined;
       }
     }
     switch (update.sessionUpdate) {

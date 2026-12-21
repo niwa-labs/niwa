@@ -342,8 +342,12 @@ for await (const chunk of Bun.stdin.stream()) {
                 : { content: { type: "text", text } }),
           } } });
         structuredPrompt = message.params.prompt[0].text;
-        const result = scenario.error
-          ? { jsonrpc: "2.0", id: message.id, error: scenario.error }
+        const errorPayload =
+          scenario.error && scenario.bindTurnId && scenario.error.data && typeof scenario.error.data === "object"
+            ? { ...scenario.error, data: { ...scenario.error.data, turnId: message.params._meta?.["minimax-code/turnId"] } }
+            : scenario.error;
+        const result = errorPayload
+          ? { jsonrpc: "2.0", id: message.id, error: errorPayload }
           : { jsonrpc: "2.0", id: message.id, result: { stopReason: scenario.stopReason ?? "end_turn" } };
         const frames = [...scenario.updates.map(args => update(...args)), result];
         const wire = frames.map(frame => JSON.stringify(frame) + "\\n").join("");
@@ -743,7 +747,7 @@ test("a turn Ncode reports failed after this side timed out is a timeout, never 
 test.each([
   [{ error: { code: -32603, message: "Internal error" } }, "ACP rejected the prompt (RPC code -32603)", undefined],
   [{ stopReason: "cancelled" }, "ACP stopped the turn: cancelled", "delivered" as const],
-])("Ncode subscription exhausted informational chunk marks failed turn (%p) as rate-limit", async (response, diagnostic, delivery) => {
+])("Ncode subscription exhausted informational chunk marks failed turn (%p) as quota", async (response, diagnostic, delivery) => {
   control = await fakeControl();
   await writeFile(join(dir, "structured-scenario"), JSON.stringify({
     ...response,
@@ -762,8 +766,15 @@ test.each([
     diagnostic,
     // Only the answer naming the terminal stop reason was settled by the agent itself.
     failure: {
-      kind: "rate-limit",
+      kind: "quota",
       code: "subscription_exhausted",
+      limit: {
+        class: "quota",
+        scope: "account",
+        observedAtMs: expect.any(Number),
+        confidence: "verified",
+        source: "provider:subscription",
+      },
       ...(delivery === undefined ? {} : { delivery }),
     },
   });
@@ -802,7 +813,18 @@ test("Ncode subscription recovered clears the exhausted flag for subsequent fail
     kind: "turn-ended",
     turn: 2,
     outcome: "failed",
-    failure: { kind: "rate-limit", code: "subscription_exhausted", delivery: "delivered" },
+    failure: {
+      kind: "quota",
+      code: "subscription_exhausted",
+      delivery: "delivered",
+      limit: {
+        class: "quota",
+        scope: "account",
+        observedAtMs: expect.any(Number),
+        confidence: "verified",
+        source: "provider:subscription",
+      },
+    },
   });
 
   await writeFile(join(dir, "structured-scenario"), JSON.stringify({
@@ -840,7 +862,7 @@ test("Ncode ACP -32000 (ACP_AUTH_REQUIRED) emits auth failure even if subscripti
   });
 });
 
-test("subscription exhausted nextRetryAtMs propagates retryAfterMs and structured auth errors are never masked", async () => {
+test("subscription exhausted nextRetryAtMs propagates retryAfterMs and verified resetAtMs and structured auth errors are never masked", async () => {
   control = await fakeControl();
   const futureAt = Date.now() + 30_000;
   await writeFile(
@@ -868,10 +890,17 @@ test("subscription exhausted nextRetryAtMs propagates retryAfterMs and structure
   const firstWait = ended();
   await control.send(session, "one");
   const first = await firstWait;
-  expect(first.failure?.kind).toBe("rate-limit");
+  expect(first.failure?.kind).toBe("quota");
   expect(first.failure?.code).toBe("subscription_exhausted");
   expect(first.failure?.retryAfterMs).toBeGreaterThan(0);
   expect(first.failure?.retryAfterMs).toBeLessThanOrEqual(30_000);
+  expect(first.failure?.limit).toMatchObject({
+    class: "quota",
+    scope: "account",
+    resetAtMs: futureAt,
+    confidence: "verified",
+    source: "provider:subscription",
+  });
 
   await writeFile(
     join(dir, "structured-scenario"),
@@ -904,6 +933,175 @@ test("subscription exhausted nextRetryAtMs propagates retryAfterMs and structure
   await control.send(session, "three");
   const third = await thirdWait;
   expect(third.failure).toEqual({ kind: "overloaded", code: "SESSION_BUSY" });
+});
+
+test("Ncode structured usage_limit and subscription_exhausted RPC errors classify as account quota without informational chunks", async () => {
+  control = await fakeControl();
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = async () => {
+    for await (const event of control!.life(session)) {
+      if (event.kind === "turn-ended") return event;
+    }
+    throw new Error("no turn-ended");
+  };
+
+  const resetAtMs = Date.now() + 120_000;
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: { code: -32603, message: "Usage limit reached", data: { code: "usage_limit", resetAtMs } },
+    }),
+  );
+  const w1 = ended();
+  await control.send(session, "one");
+  const r1 = await w1;
+  expect(r1.failure).toMatchObject({
+    kind: "quota",
+    code: "usage_limit",
+    limit: {
+      class: "quota",
+      scope: "account",
+      resetAtMs,
+      confidence: "verified",
+      source: "provider:subscription",
+    },
+  });
+  expect(r1.failure?.retryAfterMs).toBeGreaterThan(0);
+  expect(r1.failure?.retryAfterMs).toBeLessThanOrEqual(120_000);
+
+  // An earlier untimed exhausted chunk must not erase resetAtMs carried by the structured RPC error.
+  const nextRetryAtMs = Date.now() + 90_000;
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [
+        ["Subscription exhausted", "svc-1", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "exhausted" }],
+      ],
+      error: { code: -32603, message: "Subscription exhausted", data: { code: "subscription_exhausted", nextRetryAtMs } },
+    }),
+  );
+  const w2 = ended();
+  await control.send(session, "two");
+  const r2 = await w2;
+  expect(r2.failure).toMatchObject({
+    kind: "quota",
+    code: "subscription_exhausted",
+    limit: {
+      class: "quota",
+      scope: "account",
+      resetAtMs: nextRetryAtMs,
+      confidence: "verified",
+      source: "provider:subscription",
+    },
+  });
+
+  // retryAfterMs alone on a structured quota payload establishes a timed quota reset.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: { code: -32603, message: "Usage limit", data: { code: "usage_limit", retryAfterMs: 45_000 } },
+    }),
+  );
+  const w3 = ended();
+  await control.send(session, "three");
+  const r3 = await w3;
+  expect(r3.failure).toMatchObject({
+    kind: "quota",
+    code: "usage_limit",
+    retryAfterMs: 45_000,
+    limit: {
+      class: "quota",
+      scope: "account",
+      confidence: "verified",
+      source: "provider:subscription",
+    },
+  });
+  expect(r3.failure?.limit?.resetAtMs).toBe((r3.failure?.limit?.observedAtMs ?? 0) + 45_000);
+
+  // Untimed structured usage_limit emits verified account quota without a guessed reset.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: { code: -32603, message: "Usage limit", data: { code: "usage_limit" } },
+    }),
+  );
+  const w4 = ended();
+  await control.send(session, "four");
+  const r4 = await w4;
+  expect(r4.failure).toEqual({
+    kind: "quota",
+    code: "usage_limit",
+    limit: {
+      class: "quota",
+      scope: "account",
+      observedAtMs: expect.any(Number),
+      confidence: "verified",
+      source: "provider:subscription",
+    },
+  });
+
+  // ACP_AUTH_REQUIRED (-32000) still overrides even a structured usage_limit payload.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: { code: -32000, message: "Authentication required", data: { code: "usage_limit", resetAtMs } },
+    }),
+  );
+  const w5 = ended();
+  await control.send(session, "five");
+  const r5 = await w5;
+  expect(r5.failure).toEqual({ kind: "auth", code: "acp:-32000" });
+});
+
+test("Ncode active-turn usage_limit carrying native turnId settles as delivered account quota", async () => {
+  control = await fakeControl({ files: ["turn-result"] });
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = async () => {
+    for await (const event of control!.life(session)) {
+      if (event.kind === "turn-ended") return event;
+    }
+    throw new Error("no turn-ended");
+  };
+
+  const activeResetAtMs = Date.now() + 75_000;
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      bindTurnId: true,
+      updates: [],
+      error: {
+        code: -32603,
+        message: "Usage limit reached",
+        data: {
+          code: "usage_limit",
+          reason: "usage_limit",
+          retryable: false,
+          resetAtMs: activeResetAtMs,
+          retryAfterMs: 75_000,
+        },
+      },
+    }),
+  );
+  const wait = ended();
+  await control.send(session, "active-usage-limit");
+  const res = await wait;
+  expect(res.failure).toMatchObject({
+    kind: "quota",
+    code: "usage_limit",
+    delivery: "delivered",
+    retryAfterMs: 75_000,
+    limit: {
+      class: "quota",
+      scope: "account",
+      resetAtMs: activeResetAtMs,
+      confidence: "verified",
+      source: "provider:subscription",
+    },
+  });
 });
 
 const ISOLATED_ARGV = ["acp", "--no-builtin-tools", "--session-mcp-only", "--profile", "default"];

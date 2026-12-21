@@ -565,6 +565,33 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
           );
           return true;
         }
+        // Active-turn structured quota settlement (`usage_limit` / `subscription_exhausted` carrying
+        // this turn's `turnId`): Ncode ran and settled this exact turn, so mark `delivery: "delivered"`
+        // to update the shared account quota gate and release the pool charge without parking `uncertain`.
+        if (isRecord(data) && data["turnId"] === session.nativeTurnId && outcome.code !== -32000) {
+          const classified = classifyNcodeRpcError(data);
+          if (classified !== undefined && classified.kind === "quota") {
+            const timedOut = session.overdue !== undefined;
+            const diagnostic =
+              typeof data["reason"] === "string" && data["reason"].trim() !== ""
+                ? data["reason"]
+                : outcome.error || "Ncode recorded the turn as failed";
+            const delivered = deliveredFailure(classified);
+            const settled = timedOut
+              ? turnFailure("harness", { code: "timeout" })
+              : delivered.limit?.resetAtMs !== undefined || session.subscriptionResetAtMs === undefined
+                ? delivered
+                : session.resolveFailure(delivered);
+            session.failTurn(
+              new Error(diagnostic),
+              timedOut ? "The turn timed out" : diagnostic,
+              "failed",
+              undefined,
+              settled,
+            );
+            return true;
+          }
+        }
       }
       const sessionError = parseNcodeSessionError(outcome.code, outcome.data);
       if (sessionError !== undefined) {

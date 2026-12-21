@@ -665,6 +665,73 @@ describe("Pure resilience transition engine decide(...)", () => {
     expect(stopOffer.disposition).toBe("stop");
     expect(stopOffer.stopReason).toBe("policy-offer-stopped");
   });
+
+  test("Ncode subscription_exhausted and usage_limit failures classify as account quota, never burst or harness", () => {
+    const route = {
+      snapshot: {
+        pool: "ncode",
+        scopes: ["pool:ncode"],
+        accountEpoch: 1,
+        modelFamily: "minimax",
+      },
+    };
+    const timed = decide(
+      makeAttempt(),
+      {
+        failure: {
+          kind: "quota",
+          code: "subscription_exhausted",
+          retryAfterMs: 60_000,
+          limit: {
+            class: "quota",
+            scope: "account",
+            observedAtMs: NOW,
+            resetAtMs: NOW + 60_000,
+            confidence: "verified",
+            source: "provider:subscription",
+          },
+        },
+        observedAt: NOW,
+      },
+      route,
+      {},
+      NOW,
+    );
+    expect(timed.retryClass).toBe("quota");
+    expect(timed.observation.kind).toBe("quota");
+    expect(timed.observation.confidence).toBe("verified");
+    expect(timed.gateUpdates[0]).toMatchObject({
+      scope: "pool:ncode",
+      gate: "gated",
+      observationKind: "quota",
+      untilMs: NOW + 61_000,
+    });
+
+    const untimed = decide(
+      makeAttempt(),
+      {
+        failure: {
+          kind: "quota",
+          code: "usage_limit",
+          limit: {
+            class: "quota",
+            scope: "account",
+            observedAtMs: NOW,
+            confidence: "verified",
+            source: "provider:subscription",
+          },
+        },
+        observedAt: NOW,
+      },
+      route,
+      {},
+      NOW,
+    );
+    expect(untimed.retryClass).toBe("none");
+    expect(untimed.observation.kind).toBe("quota");
+    expect(untimed.observation.confidence).toBe("verified");
+    expect(untimed.disposition).toBe("stop");
+  });
 });
 
 describe("End-to-end host resilience, fake-clock cooldowns across restart, runner port, ask & adoption", () => {

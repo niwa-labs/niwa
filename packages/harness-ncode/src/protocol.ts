@@ -558,13 +558,55 @@ const NCODE_AUTH_ERROR_CODES = new Set([
   "mcp_auth_required",
 ]);
 
-export function classifyNcodeRpcError(data: unknown): TurnFailure | undefined {
+const NCODE_QUOTA_ERROR_CODES = new Set([
+  "usage_limit",
+  "usage_limit_exceeded",
+  "usage_limit_reached",
+  "subscription_exhausted",
+]);
+
+function finiteNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  const rounded = Math.round(value);
+  return Number.isSafeInteger(rounded) ? rounded : undefined;
+}
+
+export function classifyNcodeRpcError(data: unknown, nowMs = Date.now()): TurnFailure | undefined {
   if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
   const raw = data as Record<string, unknown>;
   const code = typeof raw["code"] === "string" ? raw["code"].trim() : "";
   if (code === "") return undefined;
   const norm = code.toLowerCase().replace(/[\s-]+/g, "_");
   if (NCODE_AUTH_ERROR_CODES.has(norm)) return turnFailure("auth", { code });
+  if (NCODE_QUOTA_ERROR_CODES.has(norm)) {
+    const observedAtMs = Math.round(nowMs);
+    const rawReset = finiteNonNegativeInt(raw["resetAtMs"]) ?? finiteNonNegativeInt(raw["nextRetryAtMs"]);
+    const rawRetryAfter = finiteNonNegativeInt(raw["retryAfterMs"]);
+    const resetAtMs =
+      rawReset !== undefined && rawReset > observedAtMs
+        ? rawReset
+        : rawReset === undefined && rawRetryAfter !== undefined && rawRetryAfter > 0
+          ? observedAtMs + rawRetryAfter
+          : undefined;
+    const retryAfterMs =
+      rawRetryAfter !== undefined
+        ? rawRetryAfter
+        : resetAtMs !== undefined
+          ? Math.max(0, resetAtMs - observedAtMs)
+          : undefined;
+    return turnFailure("quota", {
+      code,
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      limit: {
+        class: "quota",
+        scope: "account",
+        observedAtMs,
+        ...(resetAtMs === undefined ? {} : { resetAtMs }),
+        confidence: "verified",
+        source: "provider:subscription",
+      },
+    });
+  }
   if (norm === "session_busy") {
     return raw["retryable"] === false
       ? turnFailure("harness", { code })
